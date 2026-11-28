@@ -58,8 +58,6 @@ checkpoints_dir: checkpoints
 log_dir: logs
 results_dir: results
 model_dir: models
-# A loss term may give its own lr, the learning rate of its target's readout (dos: {weight: 100.0, lr: 0.001});
-# the stage's lr is the rate of everything else. Here every readout learns at the stage's rate.
 train_schedule:
   0:
     name: stage1

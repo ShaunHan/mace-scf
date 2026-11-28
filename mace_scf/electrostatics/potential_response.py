@@ -18,14 +18,10 @@ from torch.nn import functional as F
 RESPONSE_SCALE = .02
 # A background density of states (e/V per atom) at all energies, so that every charge has one finite level.
 DOS_FLOOR = 1.e-5
-# The density of states of every atom at the start (e/V), the same at every energy. It is of the order of 1/U, U = 5.4
-# V/e the Coulomb energy of a charge of the density width 1.5 A, where the states and the Coulomb energy resist a
-# charge alike: far fewer states at the level make an insulator, far more a metal. It is also about the mean of DFT's
-# projected states over the energy range (H 0.02, Si 0.13, O 0.2, Ir 0.74 e/V).
+# The density of states of every atom at the start (e/V), the same at every energy and for every element. It is of
+# the order of 1/U, U = 5.4 V/e the Coulomb energy of a charge of the density width 1.5 A, where the states and the
+# Coulomb energy resist a charge alike: far fewer states at the level make an insulator, far more a metal.
 DOS_START = .1
-# The pull of the start of the states toward those of an average atom, as a fraction of the mean curvature of the
-# least squares of start_from_cells. It decides only what the compositions of the training cells leave open.
-START_PULL = 1.e-3
 # The energies of the density of states of an atom reach ENERGY_RANGE (eV) to either side of its neutral level.
 # The band edges of an insulator lie about half its gap from the levels of its atoms, and the levels move by
 # volts with the potential, so the range holds band gaps up to about 15 eV. Beyond it an atom has DOS_FLOOR alone.
@@ -45,16 +41,6 @@ BAND_EDGE_ELECTRONS = 1.
 # The band edge count per volume (e/A^3) of a model whose training data have no density of states label to take it
 # from, between the counts measured on silicon and silica (6e-5) and on water (9e-5).
 BAND_EDGE_DENSITY = 7.5e-5
-# The density of states (e/V per atom) that forms no band. Band edges count only the states of each atom above it.
-# Deep in a gap the softplus of the readouts never reaches zero, and no loss sees such sparse states: a residue of
-# 3e-4 e/V on every atom narrows the band gap read in DFT's own states of silica by 1.2 eV, and of water by 0.2 eV,
-# when every state counts, and by 20 meV above the background. DFT's own states read the band gaps as closely
-# either way (silica 152 and water 75 meV above it, 142 and 86 meV with every state).
-BAND_STATES = 1.e-3
-# The intervals of the trapezoidal rule on each side of the Fermi level with which the density of states loss
-# integrates over the logarithm of the number of states counted, from the band edge count to all the states of the
-# label (label_count_nodes). On SiOx cells 16 intervals give the loss of 128 to 3 % on average, 32 to 1 %.
-DOS_INTERVALS = 16
 # The most terms (cells x counts x atoms x energies) that one evaluation of the counted states holds at once.
 COUNT_TERMS = 2**22
 # Gaussian tails below exp(-TAIL) are dropped from the exact sums of the counter charge.
@@ -78,34 +64,6 @@ def gaussian_step(x):
 
 def gaussian_ramp(x):
     return x*gaussian_step(x)+.5*gaussian(x)
-
-
-def fermi_step(x):
-    return torch.sigmoid(x)
-
-
-def fermi(x):
-    return torch.sigmoid(x)*torch.sigmoid(-x)
-
-
-class FermiRamp(torch.autograd.Function):
-    """log(1 + exp(x)), the integral of the Fermi step, whose derivative is that step at every x and in every
-    precision: the derivative that torch takes of the logarithm goes through exp(-x), which overflows in single
-    precision below x = -88, and the second derivative, which the gradient of a Fermi level needs, was then nan."""
-
-    @staticmethod
-    def forward(ctx, x):
-        ctx.save_for_backward(x)
-        return torch.logaddexp(x, torch.zeros_like(x))
-
-    @staticmethod
-    def backward(ctx, grad):
-        x, = ctx.saved_tensors
-        return grad*torch.sigmoid(x)
-
-
-def fermi_ramp(x):
-    return FermiRamp.apply(x)
 
 
 def normal_density(x):
@@ -214,7 +172,7 @@ class HeldStates(torch.autograd.Function):
 
 class AtomicResponse(nn.Module):
     """The response of every atom: its bias (neutral level), density of states on an energy grid, band offset and
-    band opening, dd_dE, d0 and local amplitudes.
+    band opening, dd_dE, d0 and local amplitudes, and in a model of spin-polarized data its spin splitting.
 
     It reads a learned mixture of the scalars and vectors of all num_layers layers, as wide as one layer. The
     multipoles of the atom reach order max_l and its local amplitudes order completion_max_l. Every order l >= 1 has
@@ -238,14 +196,15 @@ class AtomicResponse(nn.Module):
     is the middle of the atom's states and the opening how far its two halves stand apart. One number then opens,
     narrows or closes the gap of an atom, as a smooth function of its surroundings, and the coefficients keep
     describing the shape of the bands on either side. Without it a gap exists only where every coefficient inside
-    it has been brought to zero, energy by energy and for each kind of surroundings again. It is zero at the start
-    and of either sign: a negative opening lets the two halves overlap.
+    it has been brought to zero, energy by energy and for each kind of surroundings again: a new response on the
+    features of a trained SiOx model read the band gaps of silica to 343 meV after six epochs without it and to
+    211 meV with it. It is zero at the start and of either sign: a negative opening lets the two halves overlap.
 
-    The start of the density of states: DOS_START at every energy, no gap and no band edge built in, from where the
-    labels reach a metal and an insulator alike. A density of states label takes the states out of the gap of an
-    insulator and gives a metal its states at the level, and its first counts place the band edges. Without a density
-    of states label the labels can take states away, with a band gap or with a field the atom does not screen, but
-    they do not give them back.
+    The start of the density of states: DOS_START at every energy of every atom, no gap and no band edge built in,
+    from where the labels reach a metal and an insulator alike. An atom takes or gives charge only through the states
+    at its level, so at the start every atom can, and the electrostatic labels find the charges before the band
+    labels empty the gaps: a density of states label takes the states out of the gap of an insulator and gives a
+    metal its states at the level, and the band gap label places the two edges.
 
     The spin splitting. A model of spin-polarized data gives every atom one more number. Half the states of the atom
     are spin up and half spin down, the same states: those of spin up lie half the splitting lower in energy and
@@ -260,18 +219,9 @@ class AtomicResponse(nn.Module):
     density of states label, the two spins of DFT together, sees the split states.
     """
 
-    # A model saved before the spin splitting has none.
-    spin_polarized = False
-    # A model saved before the Fermi filling fills its states by their own Gaussian.
-    fermi_width = None
-
     def __init__(self, num_scalars, num_vectors, num_layers, num_elements, num_sources, energy_range=ENERGY_RANGE,
-                 smearing_width=RESOLUTION, width=64, max_l=1, completion_max_l=1, spin_polarized=False,
-                 fermi_width=None):
+                 smearing_width=RESOLUTION, width=64, max_l=1, completion_max_l=1, spin_polarized=False):
         super().__init__()
-        self.fermi_width = None if fermi_width is None else float(fermi_width)
-        if self.fermi_width is not None and not self.fermi_width > 0.:
-            raise ValueError(f'electronic_smearing_width must be a width > 0 in eV, not {fermi_width!r}')
         # The mixture maps every layer linearly and sums them, normalized like an e3nn linear map of one layer.
         self.mixer_scalar = nn.Parameter(torch.randn(num_layers*num_scalars, num_scalars))
         self.mixer_vector = nn.Parameter(torch.randn(num_layers*num_vectors, num_vectors))
@@ -288,11 +238,10 @@ class AtomicResponse(nn.Module):
         self.dd_dE_readout = nn.Linear(width, self.max_l)
         # An even number of energies, none at the centre of the grid: the lower and the upper half of the states.
         half = int(round(energy_range/smearing_width))
-        centers = (torch.arange(2*half)-half+.5)*(energy_range/half)
+        centers = (torch.arange(-half, half)+.5)*(energy_range/half)
         self.dos_width = float(centers[1]-centers[0])
         self.register_buffer('dos_centers', centers)
         self.register_buffer('dos_sides', torch.sign(centers))
-        self.register_buffer('dos_offsets', torch.full((num_elements, len(centers)), math.log(math.expm1(DOS_START))))
         self.dos_readout = nn.Linear(width, len(centers))
         self.species_bias = nn.Parameter(torch.zeros(num_elements))
         # The band offset and the band opening, each by element and as a linear map of the hidden features.
@@ -317,6 +266,8 @@ class AtomicResponse(nn.Module):
             nn.init.zeros_(layer.weight)
             if layer.bias is not None:
                 nn.init.zeros_(layer.bias)
+        # every atom starts with DOS_START at every energy
+        nn.init.constant_(self.dos_readout.bias, math.log(math.expm1(DOS_START)))
         self.register_buffer('scalar_unit', torch.ones(num_scalars))
         self.register_buffer('vector_unit', torch.ones(num_vectors))
 
@@ -335,7 +286,7 @@ class AtomicResponse(nn.Module):
         hidden = self.shared(torch.cat((chemical, torch.asinh(vector.square().sum(-1))), -1))
         bias = (attrs@self.species_bias+self.bias_readout(hidden)[..., 0])*mask
         dd_dE = positive(self.dd_dE_readout(hidden))*mask[..., None]
-        coefficients = F.softplus(self.dos_readout(hidden)+attrs@self.dos_offsets)*mask[..., None]
+        coefficients = F.softplus(self.dos_readout(hidden))*mask[..., None]
         band_offset = (attrs@self.species_band_offset+self.band_offset_readout(hidden)[..., 0])*mask
         band_opening = (attrs@self.species_band_opening+self.band_opening_readout(hidden)[..., 0])*mask
         harmonics = vector_harmonics(vector, max(self.max_l, self.completion_max_l))
@@ -372,15 +323,6 @@ class AtomicResponse(nn.Module):
         half = .5*splitting[..., None]
         return .5*torch.cat((band, band), -1), torch.cat((place-half, place+half), -1)
 
-    def filling(self):
-        """How a state empties as the level of its atom rises past it: the width of the step (eV), the share of the
-        state that is empty x widths above it, the density of that step and its integral. By default the Gaussian of
-        the states themselves; with fermi_width the Fermi function of that width, the states as levels at their
-        energies."""
-        if self.fermi_width is None:
-            return self.dos_width, gaussian_step, gaussian, gaussian_ramp
-        return self.fermi_width, fermi_step, fermi, fermi_ramp
-
     def charge(self, coefficients, level, opening, floor=DOS_FLOOR, origin=None, splitting=None):
         """The charge of the atoms, their states from origin (zero if not given) to level on the energy grid, and
         the density of states at level. With a spin splitting, those of the two spins together: half the states
@@ -389,11 +331,11 @@ class AtomicResponse(nn.Module):
             up = self.charge(coefficients, level-.5*splitting, opening, floor, origin)
             down = self.charge(coefficients, level+.5*splitting, opening, floor, origin)
             return .5*(up[0]+down[0]), .5*(up[1]+down[1])
-        w, (s, step, density, _) = self.dos_width, self.filling()
+        w = self.dos_width
         origin = torch.zeros_like(level) if origin is None else origin
-        x, x0 = self.places(level, opening)/s, self.places(origin, opening)/s
-        dq = (coefficients*(step(x)-step(x0))).sum(-1)*w+floor*(level-origin)
-        return dq, (coefficients*density(x)).sum(-1)*(w/s)+floor
+        x, x0 = self.places(level, opening)/w, self.places(origin, opening)/w
+        dq = (coefficients*(gaussian_step(x)-gaussian_step(x0))).sum(-1)*w+floor*(level-origin)
+        return dq, (coefficients*gaussian(x)).sum(-1)+floor
 
     def moments(self, coefficients, level, opening, splitting):
         """The magnetic moment of the atoms (Bohr magnetons), their spin-up minus their spin-down electrons: half
@@ -409,9 +351,10 @@ class AtomicResponse(nn.Module):
         if splitting is not None:
             return .5*(self.energy(coefficients, level-.5*splitting, origin, opening)
                        + self.energy(coefficients, level+.5*splitting, origin, opening))
-        w, (s, step, _, ramp) = self.dos_width, self.filling()
-        x, x0, span = self.places(level, opening)/s, self.places(origin, opening)/s, level-origin
-        return (coefficients*(s*(ramp(x)-ramp(x0))-span[..., None]*step(x0))).sum(-1)*w+.5*DOS_FLOOR*span.square()
+        w = self.dos_width
+        x, x0, span = self.places(level, opening)/w, self.places(origin, opening)/w, level-origin
+        return (coefficients*(w*(gaussian_ramp(x)-gaussian_ramp(x0))
+                              - span[..., None]*gaussian_step(x0))).sum(-1)*w+.5*DOS_FLOOR*span.square()
 
     def electrons(self, coefficients, level, opening, steps, splitting=None):
         """The electrons every atom takes up when the Fermi level rises by k energy spacings, k = -steps to steps.
@@ -431,51 +374,48 @@ class AtomicResponse(nn.Module):
                  for part in shifts.split(16)]
         return torch.cat(taken, -1)*w+DOS_FLOOR*shifts*w
 
-    def count_energies(self, coefficients, level, opening, mask, counts, floor, guess=None, tolerance=1.e-10,
-                       splitting=None):
-        """The energies, from the Fermi level, at which the states of every cell hold counts (cells, M): electrons
-        above the Fermi level for a positive count, holes below it for a negative one. Returns them with the sign of
-        the counts.
+    def band_edges(self, coefficients, level, opening, mask, count, splitting=None, tolerance=1.e-10):
+        """How far the valence band maximum lies below the Fermi level and the conduction band minimum above it: the
+        distances at which the states of every cell hold count (cells,) holes below the Fermi level and count
+        electrons above it.
 
-        The states of the atoms at their levels (level, the bias and potential of each atom minus the Fermi level) are
-        those of the ground state, its potential held fixed, as the eigenvalues of DFT are those of its ground-state
-        Hamiltonian, so an energy is the Fermi level the cell would reach by taking up or giving away that many
-        electrons with its potentials held. Every atom's states count above BAND_STATES only, so that the sparse
-        residue a gap keeps does not move them. The count rises monotonically with the distance from the Fermi level,
-        so each distance is the root of a monotone function, which Newton steps kept inside a bracket find, for all
-        counts at once. They start from guess (cells, M), distances such as those of the label, where it is finite,
-        and from the middle of the range elsewhere. One differentiable Newton step at the root (HeldStates) gives the
-        derivative in the coefficients, the levels and the band openings; a level passed detached is held. The step
-        divides by the states of the cell at the root, taken no smaller than floor (e/V per cell, (cells,)): an
-        energy in a sparse stretch between bands moves by volts as the states there change by little, and its
-        derivative is then that of one at the onset of a band. An energy lies within the energy range of the states:
-        a cell whose states hold less there has it read at that range, with the derivative of a count reached there,
-        which asks for the missing states. Extrapolated beyond the range by the step, such a read once came out at
-        tens of eV. With a spin splitting the states of both spins are counted (spin_states), as the eigenvalues of
-        both spins make the label.
+        The states of the atoms at their levels (level, the potential of each atom minus the Fermi level on its
+        energy grid) are those of the ground state, its potential held fixed, as the eigenvalues of DFT are those of
+        its ground-state Hamiltonian, so an edge is the Fermi level the cell would reach by giving away or taking up
+        count electrons with its potentials held. Every state counts, also the sparse ones a gap keeps: they move
+        the edges, so the band gap loss sees them and takes them out. The count rises monotonically with the distance
+        from the Fermi level, so each distance is the root of a monotone function, which Newton steps kept inside a
+        bracket find.
+        One differentiable Newton step at the root (HeldStates) gives the derivative in the coefficients, levels and
+        openings; a level passed detached is held. The step divides by the states of the cell at the root, taken no
+        smaller than count over the width of the states, which an edge on the onset of a band holds at least: an edge
+        in a sparse stretch between bands moves by volts as the states there change by little, and its derivative is
+        then that of one at the onset of a band. An edge lies within the energy range of the states: a cell whose
+        states hold less there has it read at that range, with the derivative of a count reached there, which asks
+        for the missing states. With a spin splitting the states of both spins are counted (spin_states), as the
+        eigenvalues of both spins make the label.
         """
         w, top = self.dos_width, float(self.dos_centers[-1])
-        band, place = self.spin_states(F.relu(coefficients-BAND_STATES), self.places(level, opening), splitting)
+        band, place = self.spin_states(coefficients, self.places(level, opening), splitting)
         # No finer than the energies resolve in the precision of the model: in single precision a tolerance of 1e-10
         # eV is never met, and every read took all its steps.
         tolerance = max(tolerance, 16.*torch.finfo(level.dtype).eps*top)
         # The levels of the atoms rise as the Fermi level falls: holes are counted by raising them, electrons by
         # lowering them, both by the distance.
-        direction, target = -torch.sign(counts), counts.abs()
+        direction = torch.tensor([1., -1.], dtype=level.dtype, device=level.device).expand(len(count), -1)
+        target, floor = count[:, None].expand(-1, 2), count/w
         part = max(1, COUNT_TERMS//max(1, place.numel()))
-        guess = torch.full_like(target, float('nan')) if guess is None else guess.detach().to(target)
         distances, slopes, short = [], [], []
         with torch.no_grad():
             fixed, start = band.detach(), place.detach()
-            for sign, count, first in zip(direction.split(part, -1), target.split(part, -1), guess.split(part, -1)):
+            for sign, goal in zip(direction.split(part, -1), target.split(part, -1)):
                 def held(distance):
                     passed, states = held_states(fixed, start, mask, sign*distance, w)
-                    return sign*passed-count, states
-                low, high = torch.zeros_like(count), torch.full_like(count, top)
+                    return sign*passed-goal, states
+                low, high = torch.zeros_like(goal), torch.full_like(goal, top)
                 reached = held(high)[0] >= 0.
                 short.append(~reached)
-                first = torch.where(torch.isfinite(first), first.clamp(0., top), .5*high)
-                distance = torch.where(reached, first, high)
+                distance = torch.where(reached, .5*high, high)
                 for _ in range(200):
                     value, slope = held(distance)
                     low, high = torch.where(value < 0., distance, low), torch.where(value < 0., high, distance)
@@ -494,17 +434,8 @@ class AtomicResponse(nn.Module):
         value = direction*HeldStates.apply(band, place, mask, direction*distance, w, part)-target
         # at the range the step keeps the read where it is: only its derivative asks for the missing states
         value = value-torch.where(short, value.detach(), 0.)
-        return -direction*(distance-value/slope)
-
-    def band_edges(self, coefficients, level, opening, mask, count, floor=None, tolerance=1.e-10, splitting=None):
-        """How far the valence band maximum lies below the Fermi level and the conduction band minimum above it: where
-        the states of each cell hold count holes below it and count electrons above it (count_energies). The floor of
-        the derivatives is by default count over the width of the states, which an edge on the onset of a band holds
-        at least."""
-        floor = count/self.dos_width if floor is None else floor
-        energies = self.count_energies(coefficients, level, opening, mask, torch.stack((-count, count), -1), floor,
-                                       tolerance=tolerance, splitting=splitting)
-        return -energies[:, 0], energies[:, 1]
+        edges = distance-value/slope
+        return edges[:, 0], edges[:, 1]
 
 
 def reciprocal_grid(cell, cutoff):
@@ -890,8 +821,7 @@ class PotentialResponse(ScaleShiftMACE):
 
     def __init__(self, density_width=1.5, kspace_cutoff_factor=1., fermi_level_offset=0.,
                  short_range_potential=True, energy_range=ENERGY_RANGE, smearing_width=RESOLUTION,
-                 band_edge_density=None, max_l=1, completion_max_l=None, spin_polarized=False,
-                 electronic_smearing_width=None, **kwargs):
+                 band_edge_density=None, max_l=1, completion_max_l=None, spin_polarized=False, **kwargs):
         super().__init__(keep_last_layer_irreps=True, **kwargs)
         # The energy zeros of the elements are trained with the model: the energy of the response moves along
         # directions of the composition, such as the number of protons, while the response learns.
@@ -934,7 +864,7 @@ class PotentialResponse(ScaleShiftMACE):
         self.response = AtomicResponse(irreps.count('0e'), irreps.count('1o'), layers, num_elements, len(sources),
                                        energy_range=energy_range, smearing_width=float(smearing_width),
                                        max_l=self.max_l, completion_max_l=self.completion_max_l,
-                                       spin_polarized=spin_polarized, fermi_width=electronic_smearing_width)
+                                       spin_polarized=spin_polarized)
 
     def __getstate__(self):
         # The replay head and its frames serve training only; a saved model is MACE-VOLT alone.
@@ -1102,13 +1032,13 @@ class PotentialResponse(ScaleShiftMACE):
         # band label that reaches them moves the charges of every frame. No bias enters: the bias of an atom is
         # where it is neutral, not where its bands are (AtomicResponse). Its band offset and its band opening do,
         # and the labels of the bands train them with the states. The same read serves every cell.
-        aligned = (level-response[0]).detach()+response[5]
+        aligned, opening = (level-response[0]).detach()+response[5], response[6]
         splitting = response[7]
         if splitting is not None:
             # The magnetic moments are read like the bands, at the held levels of the atoms: the magnetization
             # density label trains the spin splitting and the states, and no charge moves with it. Its Fourier modes
             # are those of the moments as points on the atoms, raw like the density.
-            moments = self.response.moments(response[2], aligned, response[6], splitting)*space.present
+            moments = self.response.moments(response[2], aligned, opening, splitting)*space.present
             output.update(magnetic_moments=space.unpack(moments), magnetic_moment=moments.sum(-1),
                           fourier_magnetization_density=point_modes(moments, space)*space.ngrid)
         for key in ('fourier_density', 'fourier_potential', 'fourier_magnetization_density'):
@@ -1126,29 +1056,29 @@ class PotentialResponse(ScaleShiftMACE):
         spectrum = spectrum is not None and spectrum.numel() > 0
         if band_edges or labelled or spectrum:
             # The band edges are those of the ground state, as DFT band edges are eigenvalues of the ground-state
-            # Hamiltonian: the states of the final minimum's response at its levels, the potential held fixed and
-            # each atom's states counted above BAND_STATES, hold band_edge_density holes per volume of the cell
-            # between the valence band maximum and the Fermi level, and as many electrons between it and the
-            # conduction band minimum, and no more than BAND_EDGE_ELECTRONS in the cell. Per volume, the edges of a
-            # supercell are those of its cell. Without the bound, a large cell would count more than its first state
-            # holds and read its edges past that state. No charge is added to the cell, so no charging energy or
-            # screening of an added charge enters the edges, in a slab or in bulk. The Fermi level is -dE/dQ in
-            # every cell, metal or not, and the edges lie below and above it.
+            # Hamiltonian: the states of the final minimum's response at its levels, the potential held fixed,
+            # hold band_edge_density holes per volume of the cell between the valence band maximum and the Fermi
+            # level, and as many electrons between it and the conduction band minimum, and no more than
+            # BAND_EDGE_ELECTRONS in the cell. Per volume, the edges of a supercell are those of its cell. Without
+            # the bound, a large cell would count more than its first state holds and read its edges past that
+            # state. No charge is added to the cell, so no charging energy or screening of an added charge enters
+            # the edges, in a slab or in bulk. The Fermi level is -dE/dQ in every cell, metal or not, and the
+            # edges lie below and above it.
             count = ((self.band_edge_density or BAND_EDGE_DENSITY)*space.volume).clamp_max(BAND_EDGE_ELECTRONS)
             if band_edges or not training:
-                below, above = self.response.band_edges(response[2], aligned, response[6], space.present, count,
-                                                        splitting=splitting)
+                below, above = self.response.band_edges(response[2], aligned, opening, space.present, count,
+                                                        splitting)
                 output.update(valence_band_maximum=fermi_level-below, conduction_band_minimum=fermi_level+above,
-                              band_gap=below+above, band_edge_distances=torch.stack((below, above), -1))
+                              band_gap=below+above)
             if labelled or spectrum:
-                # For the band labels the same edges are counted from where the Fermi level of the label lies in
-                # the states of the model (it lies below that of the model by their difference, held; a frame
-                # without a Fermi level label keeps the Fermi level of the model). The labels then speak of the
-                # states alone: an insulator has none within half its gap of that level, a metal has states at
-                # it. The Fermi level of the model enters neither, and its own label trains it. Counted from the
-                # Fermi level of the model, a band label and a Fermi level off its label are traded against each
-                # other: the bands of an insulator follow the wrong level, or a metal is told to empty the
-                # states between the two levels.
+                # For the band labels the states are read from where the Fermi level of the label lies in the
+                # states of the model (it lies below that of the model by their difference, held; a frame without
+                # a Fermi level label keeps the Fermi level of the model). The labels then speak of the states
+                # alone: an insulator has none within half its gap of that level, a metal has states at it. The
+                # Fermi level of the model enters neither, and its own label trains it. Read from the Fermi level
+                # of the model, a band label and a Fermi level off its label are traded against each other: the
+                # bands of an insulator follow the wrong level, or a metal is told to empty the states between the
+                # two levels.
                 known = torch.zeros_like(fermi_level, dtype=torch.bool)
                 apart = torch.zeros_like(fermi_level)
                 if data.get('fermi_level') is not None and data.get('fermi_level_weight') is not None:
@@ -1156,53 +1086,37 @@ class PotentialResponse(ScaleShiftMACE):
                     apart = torch.where(known, (fermi_level-data['fermi_level'].reshape(-1).to(fermi_level)).detach(),
                                         apart)
                 placed = aligned+apart[:, None]*space.present
-                counts, label = torch.stack((-count, count), -1), None
-                if spectrum:
-                    # The density of states label is the total density of states of the cell, the eigenvalues of
-                    # DFT counted from its Fermi level. For every number of states t that the cell could take up
-                    # or give away with its potentials held, it holds the Fermi level the cell would reach, the
-                    # energy at which its states counted from the Fermi level hold t. The loss compares these
-                    # energies of the model, read like the band edges from the Fermi level of the label, with those
-                    # of DFT, smoothed like the states of the model, over every t from the band edge count to all
-                    # the states of the label, evenly in ln t (label_count_nodes). The first counts are the band
-                    # edges. A cell without a Fermi level label has no origin for its label and no density of
-                    # states loss.
-                    counts, weights, label, shifted, shift = label_count_nodes(data, count.detach(),
-                                                                                self.response.dos_width)
-                    weights = torch.where(known[:, None] & torch.isfinite(label), weights, 0.)
-                energies = self.response.count_energies(response[2], placed, response[6], space.present, counts,
-                                                        count/self.response.dos_width,
-                                                        None if label is None else label.abs(), splitting=splitting)
-                side = counts.shape[1]//2
-                output['band_edge_distances_at_label'] = torch.stack((-energies[:, 0], energies[:, side]), -1)
-                if spectrum:
-                    output.update(dos_count_energies=energies, dos_count_energies_dft=label,
-                                  dos_count_weights=weights, dos_count_energies_shifted=shifted,
-                                  dos_count_shift=shift)
-                    # The same label the other way round: at every energy E of the states of the model, the number
-                    # of states per atom between the Fermi level and E, electrons above it and holes below it
-                    # (negative), the charge per atom the cell would take up if its Fermi level moved to E with
-                    # its potentials held. The states of DFT are smoothed like those of the model (label_electrons).
-                    w = self.response.dos_width
-                    steps = len(self.response.dos_centers)//2
-                    grid = torch.arange(-steps, steps+1, device=level.device, dtype=level.dtype)*w
-                    band, place = self.response.spin_states(response[2], self.response.places(placed, response[6]),
-                                                            splitting)
-                    atoms = space.present.sum(-1, keepdim=True)
-                    # the levels of the atoms fall as the Fermi level rises: the electrons taken up are the states
-                    # passed, with their sign
-                    passed = HeldStates.apply(band, place, space.present,
-                                              -grid.expand(len(count), -1).contiguous(), w,
-                                              max(1, COUNT_TERMS//max(1, place.numel())))
-                    electrons, held = label_electrons(data, grid, w)
-                    output.update(dos_electrons=-passed/atoms, dos_electrons_dft=electrons.to(level)/atoms,
-                                  dos_electrons_mask=held & known[:, None])
+            if labelled:
+                # the two band edges, for the band gap loss
+                output['band_edge_distances_at_label'] = torch.stack(self.response.band_edges(
+                    response[2], placed, opening, space.present, count, splitting), -1)
+            if spectrum:
+                # The density of states label is the total density of states of the cell, the eigenvalues of DFT
+                # counted from its Fermi level. At every energy E of the states of the model, the model and the
+                # label are compared by the number of states per atom between the Fermi level and E, electrons
+                # above it and holes below it (negative): the charge per atom the cell would take up if its Fermi
+                # level moved to E with its potentials held. The states of DFT are smoothed like those of the
+                # model (label_electrons). A cell without a Fermi level label has no origin for its label and no
+                # density of states loss. Which atom holds which state no label says: the states of the cell are
+                # compared, and the electrostatic labels and the Fermi level place them on the atoms.
+                w = self.response.dos_width
+                steps = len(self.response.dos_centers)//2
+                grid = torch.arange(-steps, steps+1, device=level.device, dtype=level.dtype)*w
+                band, place = self.response.spin_states(response[2], self.response.places(placed, opening), splitting)
+                atoms = space.present.sum(-1, keepdim=True)
+                # the levels of the atoms fall as the Fermi level rises: the electrons taken up are the states
+                # passed, with their sign
+                passed = HeldStates.apply(band, place, space.present, -grid.expand(len(count), -1).contiguous(), w,
+                                          max(1, COUNT_TERMS//max(1, place.numel())))
+                electrons, held = label_electrons(data, grid, w)
+                output.update(dos_electrons=-passed/atoms, dos_electrons_dft=electrons.to(level)/atoms,
+                              dos_electrons_mask=held & known[:, None])
         if dos:
             # The density of states of every atom, as the electrons it takes up when the Fermi level moves by the
             # energies at the potential of the ground state, over the energy range of its states, and of the cell.
             steps = len(self.response.dos_centers)//2
             energies = torch.arange(-steps, steps+1, device=level.device, dtype=level.dtype)*self.response.dos_width
-            curves = self.response.electrons(response[2], aligned, response[6], steps, splitting)
+            curves = self.response.electrons(response[2], aligned, opening, steps, splitting)
             output.update(atomic_electrons=space.unpack(curves), dos_energies=energies,
                           cell_electrons=(curves*space.present[..., None]).sum(1))
         if training and getattr(self, 'replay', None) is not None:
@@ -1243,80 +1157,6 @@ class PotentialResponse(ScaleShiftMACE):
             'fourier_density': coarse/smooth[..., None]*space.ngrid,
             'fourier_potential': torch.view_as_real(potential)*space.ngrid,
         }
-
-
-def label_count_nodes(data, edge, width, intervals=DOS_INTERVALS, spacing=.005):
-    """The numbers of states at which the density of states loss compares the energies of the model and of DFT, their
-    weights, and the energies (eV, from the Fermi level of the label) at which the label of every cell holds them.
-
-    The states of the label are smoothed like those of the model, each bin a Gaussian step of the model's width, and
-    counted from its Fermi level, holes below it and electrons above it, on a grid of spacing eV at least two widths
-    inside the energies of the label, where the smoothing misses no state. The count is a smooth monotone function of
-    the energy, inverted by linear interpolation on that grid. On each side the numbers t run from the band edge count
-    edge (cells,) to all the states T that the label holds on that side, evenly in ln t: the intervals + 1 numbers
-    edge (T/edge)^(k/intervals), k = 0 .. intervals, with the weights of the trapezoidal rule in ln t, so that the
-    loss is the integral of the squared energy error over ln t from the band edge to all the states. The first number
-    of each side is the band edge. A side whose label holds no more than the band edge count, a cell without a label
-    and a cell whose label does not hold its Fermi level have weight zero and nan energies. Returns three (cells,
-    2 (intervals + 1)): the numbers with the sign of their side, holes first and negative, then the weights and the
-    energies.
-
-    The same energies read from other origins. The states of DFT at its Fermi level count below it or above it by a
-    hair: where the Fermi level lies in a band, a spectrum misplaced by 20 meV holds a few electrons more on one side
-    of it, and if a gap follows, the energy at those few electrons differs by the whole gap. So the label is also
-    read with its count started c electrons away, for c each of the numbers above: the energies E(t + c) - E(c),
-    measured from the Fermi level E(c) that c electrons more or fewer would give, with that shift E(c). The loss
-    takes the closest reading and adds the square of its shift (dos_energy_squares), so a spectrum misplaced by d
-    costs no more than d^2 in any cell. In a cell with a gap at its Fermi level every such shift is half the gap or
-    more, and the reading from the Fermi level itself stays the closest. Returns them as two more tensors, (cells,
-    1 + 2 (intervals + 1), 2 (intervals + 1)) and (cells, 1 + 2 (intervals + 1)): the first reading is the one from
-    the Fermi level, with shift zero; nan marks a number the label does not hold."""
-    nodes = intervals+1
-    reference = edge.detach().double()
-    fraction = torch.arange(nodes, device=edge.device, dtype=torch.float64)/intervals
-    trapezoid = torch.ones(nodes, device=edge.device, dtype=torch.float64)
-    trapezoid[0] = trapezoid[-1] = .5
-    counts = torch.cat((-reference[:, None].expand(-1, nodes), reference[:, None].expand(-1, nodes)), -1).clone()
-    weights, energies = torch.zeros_like(counts), torch.full_like(counts, float('nan'))
-    shifted = torch.full((len(counts), 2*nodes+1, 2*nodes), float('nan'), dtype=counts.dtype, device=counts.device)
-    shift = torch.full((len(counts), 2*nodes+1), float('nan'), dtype=counts.dtype, device=counts.device)
-    start = first = 0
-    for graph, (rows, bins) in enumerate(data['dos_shape'].reshape(-1, 2).tolist()):
-        if rows == 0:
-            continue
-        states = data['dos'][start:start+rows*bins].reshape(rows, bins).to(counts).sum(0)
-        energy = data['dos_energy'][first:first+bins].to(counts)
-        start, first = start+rows*bins, first+bins
-        low, high = float(energy[0])+2.*width, float(energy[-1])-2.*width
-        if not low < 0. < high:
-            continue
-        grid = torch.arange(low, high, spacing, device=counts.device, dtype=counts.dtype)
-        held = states*(energy[1]-energy[0])
-        count = (held*(gaussian_step((grid[:, None]-energy)/width)-gaussian_step(-energy/width))).sum(-1)
-        # where no state lies the count is flat; a vanishing ramp keeps its inverse single valued
-        count = count+1.e-12*torch.arange(len(grid), device=grid.device, dtype=grid.dtype)
-        for side, total in enumerate((-float(count[0]), float(count[-1]))):
-            span = math.log(total/float(reference[graph])) if total > float(reference[graph]) > 0. else 0.
-            if span > 0.:
-                columns = slice(side*nodes, (side+1)*nodes)
-                counts[graph, columns] = (2*side-1)*reference[graph]*torch.exp(span*fraction)
-                weights[graph, columns] = span/intervals*trapezoid
-        def energy_at(number):
-            upper = torch.searchsorted(count, number).clamp(1, len(grid)-1)
-            lower = upper-1
-            return grid[lower]+(number-count[lower])/(count[upper]-count[lower])*spacing
-        energies[graph] = torch.where(weights[graph] > 0., energy_at(counts[graph]), float('nan'))
-        # the readings from the Fermi levels E(c), c = 0 and every number of the label
-        offsets = torch.cat((counts.new_zeros(1), torch.where(weights[graph] > 0., counts[graph], 0.)))
-        moved = counts[graph][None, :]+offsets[:, None]
-        origin = torch.cat((counts.new_zeros(1), torch.nan_to_num(energies[graph])))
-        held_there = (moved > count[0]) & (moved < count[-1]) & (weights[graph] > 0.)[None, :]
-        shifted[graph] = torch.where(held_there, energy_at(moved.reshape(-1)).reshape(moved.shape)-origin[:, None],
-                                     float('nan'))
-        shift[graph] = torch.where(torch.cat((weights.new_ones(1, dtype=torch.bool), weights[graph] > 0.)), origin,
-                                   float('nan'))
-    return (counts.to(edge.dtype), weights.to(edge.dtype), energies.to(edge.dtype), shifted.to(edge.dtype),
-            shift.to(edge.dtype))
 
 
 def label_electrons(data, grid, width):
@@ -1431,70 +1271,11 @@ def hats(k2, cutoff, knots):
     return basis
 
 
-@torch.no_grad()
-def start_from_cells(response, dataset, numbers):
-    """The states of every element start at its share of the states of the training cells.
-
-    At every energy of the grid the shares are the non-negative least squares solution of the density of states
-    labels per atom of the training cells, smoothed by the bins of the model and read from the Fermi level of the
-    label (a state at electron energy E lies at -E on the axis of the potential), over the fractions of the elements
-    in each cell, the way the energy zeros of the elements are fitted to total energies. Only the energies at least
-    two widths inside those of a label use it. A weak pull toward the states of an average atom, the mean label per
-    atom, START_PULL of the mean curvature of the data, decides what the compositions leave open: in a data set whose
-    cells have nearly one composition, water at O:H = 1:2 or a metal slab under a water film of nearly constant size,
-    the least squares alone give the states of the cell to one element, and with the pull every atom starts with
-    those of an average atom. Directions the compositions do determine keep their solution. The shares are floored
-    at BAND_STATES, the background that counts for the charges and not for the bands, and set the offsets of the
-    coefficients, so that at the start every atom of an element holds its share.
-    """
-    from scipy.optimize import nnls
-    w, centers = response.dos_width, response.dos_centers.double().cpu()
-    rows, targets, masks = [], [], []
-    for data in dataset:
-        shape = getattr(data, 'dos_shape', None)
-        if shape is None or int(shape[0]) == 0 or float(data.dos_weight) <= 0.:
-            continue
-        lines, bins = (int(n) for n in shape)
-        energy = data.dos_energy.double()
-        cell = data.dos.reshape(lines, bins).double().sum(0)
-        step = float(energy[1]-energy[0])
-        # a state at electron energy E lies at -E on the axis of the potential
-        at = -centers
-        density = (cell@(step*gaussian((at[:, None]-energy[None, :])/w)/w).T).numpy()
-        count = data.node_attrs.double().sum(0).numpy()
-        rows.append(count/count.sum())
-        targets.append(density/count.sum())
-        masks.append(((at > energy[0]+2.*w) & (at < energy[-1]-2.*w)).numpy())
-    if not rows:
-        logging.info(f'The states start with {DOS_START:g} e/V at every energy: the training data have no density of '
-                     f'states labels')
-        return
-    rows, targets, masks = np.array(rows), np.array(targets), np.array(masks)
-    present = rows.sum(0) > 0
-    shares = np.full(response.dos_offsets.shape, DOS_START)
-    for j in range(len(centers)):
-        use = masks[:, j]
-        if not use.any():
-            continue
-        a, b = rows[use][:, present], targets[use, j]
-        pull = math.sqrt(START_PULL*np.trace(a.T@a)/a.shape[1])
-        shares[present, j] = nnls(np.vstack((a, pull*np.eye(a.shape[1]))),
-                                  np.concatenate((b, np.full(a.shape[1], pull*b.mean()))))[0]
-    shares = np.maximum(shares, BAND_STATES)
-    with torch.no_grad():
-        response.dos_offsets.copy_(torch.log(torch.expm1(torch.as_tensor(shares))).to(response.dos_offsets))
-    shown = ', '.join(f'{numbers[i]}: {float(shares[i].sum()*w):.2f} ({float(shares[i][len(centers)//2]):.3f} at the '
-                      f'Fermi level)' for i in range(len(shares)) if present[i])
-    logging.info(f'The states of the elements start at their shares of the states of {len(rows)} training cells, the '
-                 f'non-negative least squares over their compositions at every energy with a pull of {START_PULL:g} '
-                 f'toward an average atom; states within the energy range: {shown}')
-
-
 def band_edge_readings(dataset, width):
     """What reads the band gap of DFT from its own states, per gapped frame with a density of states label: the
     volume of its cell, its band gap label, and the holes and the electrons that its states, smoothed by width like
     the states of the model and counted from the Fermi level of the label as the density of states loss counts them
-    (label_count_nodes), hold up to each distance from the Fermi level.
+    (label_electrons), hold up to each distance from the Fermi level.
 
     Frames whose edges do not both lie well inside the energies of the label are left out.
     """
@@ -1584,7 +1365,6 @@ def initialize_potential_response(model, args, train_loader, device):
                          f'{model.atomic_numbers.tolist()} fitted to {len(fermi)} Fermi level and {len(vacuum)} vacuum '
                          f'potential labels, {[round(float(x), 2) for x in solution[1:]]} V A^3, Fermi level offset '
                          f'{float(model.fermi_level_offset):.4f} V; they train with the model')
-    start_from_cells(model.response, dataset, model.atomic_numbers.tolist())
     if model.band_edge_density is None:
         frames = band_edge_readings(train_loader.dataset, model.response.dos_width)
         if frames:
@@ -1669,11 +1449,13 @@ class FourierPotentialError(FourierError):
 
 
 class FourierMagnetizationDensityError(FourierError):
-    # magnetization density, spin-up minus spin-down electrons, in (thousandths of a Bohr magneton/A^3)^2. The modes
+    # magnetization density, spin-up minus spin-down electrons, in (hundredths of a Bohr magneton/A^3)^2: the moments
+    # of the atoms of a magnet are of the order of a Bohr magneton, a thousand times the charges that the density
+    # label resolves, and in the unit of the density this term was 95 % of the loss of a first training. The modes
     # of the model, shorter than 1.85 1/A at a density width of 1.5 A, hold one to four numbers per atom, and a
     # width up to about 1 A keeps them all: the moment of every atom is then compared. At the 3 A of the density
     # the moments of neighbouring atoms blur into one.
-    key, scale = 'fourier_magnetization_density', 1.e-6
+    key, scale = 'fourier_magnetization_density', 1.e-4
 
     def __init__(self, smearing_widths=(1.,)):
         super().__init__(smearing_widths)
@@ -1697,47 +1479,21 @@ def weighted_mean_squared_error_vacuum_potential(ref, pred):
 
 
 def weighted_mean_squared_error_band_gap(ref, pred):
-    # band_gap: [n_graphs, ], predicted for batches with band gap labels only. The Fermi level label of a cell with
-    # a gap is the middle of its gap (zero smearing), so the two labels place both band edges: half the band gap
-    # label below and above the Fermi level label, and at it in a metal. The loss is the squared error of the gap
-    # plus that of the difference of the two edge distances, twice the squared errors of the two edges, with the
-    # distances counted from the Fermi level of the label in the states of the model (forward); a frame without a
-    # Fermi level label has them counted from the Fermi level of the model.
+    # band_edge_distances_at_label: [n_graphs, 2], how far the valence band maximum lies below and the conduction
+    # band minimum above the Fermi level of the label in the states of the model (forward), predicted for batches
+    # with band gap labels only; a frame without a Fermi level label has them from the Fermi level of the model. The
+    # Fermi level label of a cell with a gap is the middle of its gap (zero smearing), so both band edges of DFT lie
+    # half the band gap label from it, and those of a metal at it. The loss is the squared error of the two edges.
     if pred.get('band_edge_distances_at_label') is None:
         return ref.weight.new_zeros(())
-    below, above = pred['band_edge_distances_at_label'].unbind(-1)
-    configs_weight = ref.weight*ref.band_gap_weight
-    return torch.mean(configs_weight*(torch.square(ref['band_gap']-below-above)+torch.square(above-below)))
+    error = pred['band_edge_distances_at_label']-.5*ref['band_gap'][:, None]
+    return torch.mean(ref.weight*ref.band_gap_weight*error.square().sum(-1))
 
 
-def dos_energy_squares(pred):
-    """The energy error of the density of states of every cell (eV^2): the mean of the squared error of the energy at
-    which its states hold t, over ln t from the band edge count to all the states of its label on both sides of the
-    Fermi level, and whether the cell has one.
-
-    The label is read from its Fermi level and from the Fermi levels a few electrons more or fewer would give
-    (label_count_nodes); each reading costs its mean squared error plus the square of its shift, and the closest one
-    counts. A reading must hold at least half the numbers of the label."""
-    weights = pred['dos_count_weights']
-    total = weights.sum(-1)
-    label = pred['dos_count_energies_shifted']
-    held = torch.isfinite(label) & (weights > 0.)[:, None]
-    error = torch.where(held, pred['dos_count_energies'][:, None]-label, 0.)
-    share = weights[:, None]*held
-    part = share.sum(-1)
-    shift = pred['dos_count_shift']
-    squares = ((share*error.square()).sum(-1)/part.clamp_min(torch.finfo(part.dtype).tiny)
-               + torch.nan_to_num(shift).square())
-    usable = (part >= .5*total[:, None]) & torch.isfinite(shift) & (total > 0.)[:, None]
-    squares = torch.where(usable, squares, torch.full_like(squares, float('inf')))
-    best = squares.min(-1).values
-    return torch.where(total > 0., best, torch.zeros_like(best)), total > 0.
-
-
-def dos_count_squares(pred):
-    """The count error of the density of states of every cell (e^2 per atom^2), which validation reports: the mean
-    squared error of the number of states per atom between the Fermi level and E, over the energies E that its label
-    holds; and whether the cell has a label."""
+def dos_squares(pred):
+    """The density of states error of every cell (e^2 per atom^2): the mean squared error of the number of states
+    per atom between the Fermi level and E, over the energies E that its label holds; and whether the cell has a
+    label. Its root is the density of states error that validation reports."""
     held = pred['dos_electrons_mask']
     error = torch.where(held, pred['dos_electrons']-pred['dos_electrons_dft'], 0.)
     number = held.sum(-1)
@@ -1745,77 +1501,23 @@ def dos_count_squares(pred):
 
 
 def weighted_mean_squared_error_dos(ref, pred):
-    # The density of states label is compared both ways, and the loss is the sum of the two errors.
-    # dos_count_energies: [n_graphs, 2 (DOS_INTERVALS + 1)], the energies (eV, from the Fermi level of the label) at
-    # which the states of every cell hold t holes below it and t electrons above it, at the numbers t of
-    # label_count_nodes, the energies of its label there and their weights, predicted for batches with density of
-    # states labels only. Per cell the integral of the squared energy error over ln t from the band edge count to all
-    # the states of its label, divided by the length of that range, so that the weight means the same for every cell.
-    # The energy at which a cell holds t is the Fermi level it would reach by taking up or giving away t electrons
-    # with its potentials held, so the loss is the Fermi level loss of every charge the label describes. At equal
-    # numbers of states every state costs its energy error, a transport distance between the two spectra, where at
-    # equal energies a misplaced band edge costs only the few states near it. Evenly in ln t every factor of t weighs
-    # the same: no number is singled out, a supercell weighs as its cell, and the few states at a band edge weigh as
-    # the bands. The label is compared up to a rigid shift, which costs its square (label_count_nodes). The first
-    # numbers are the band edges, but they hold 1/32 of this loss, and the label, a histogram of 0.05 eV smoothed
-    # like the states, returns the band gaps of DFT only to 66 meV: the band gap term trains the two edges on the
-    # eigenvalues themselves. Which atom holds which state no label says: the states of the cell are compared, and the
-    # electrostatic labels and the Fermi level place them on the atoms.
-    # dos_electrons: [n_graphs, n_energies], the states per atom of every cell between the Fermi level and each
-    # energy of the states of the model (electrons above the Fermi level, holes below it), its label on the same
-    # energies and where the label holds them (dos_count_squares). The number of states up to each energy is the
-    # charge per atom the cell would take up if its Fermi level moved there, what the charges of the model are made
-    # of. Every energy weighs the same, so this error is that of the bands, hundreds of states, and it is the
-    # density of states error that validation reports. The two see different errors. Whether a cell is a metal and
-    # how wide its gap is are a few states at the Fermi level and at the band edges, thousandths of a band: the
-    # counts do not see them, and trained on the counts alone single silica and water cells had band gaps wrong by
-    # 0.5 to 3.4 eV in validation. The energies over ln t hold few numbers inside a band: trained on them alone the
-    # counts were off by twice as much (79 against 35 me per atom on SiOx).
-    if pred.get('dos_count_weights') is None:
+    # dos_electrons: [n_graphs, n_energies], the states per atom of every cell between the Fermi level and each energy
+    # of the states of the model (electrons above the Fermi level, holes below it), its label on the same energies
+    # and where the label holds them, predicted for batches with density of states labels only. The number of states
+    # up to an energy is the charge per atom the cell would take up if its Fermi level moved there with its
+    # potentials held, what the charges of the model are made of. Every energy weighs the same, so the loss is that
+    # of the bands, hundreds of states. Whether a cell is a metal and how wide its gap is are a few states at the
+    # Fermi level and at the band edges, thousandths of a band, which this loss does not see: the band gap loss
+    # trains the two edges on the eigenvalues themselves.
+    if pred.get('dos_electrons') is None:
         return ref.weight.new_zeros(())
-    return torch.mean(ref.weight*ref.dos_weight*(dos_energy_squares(pred)[0]+dos_count_squares(pred)[0]))
+    return torch.mean(ref.weight*ref.dos_weight*dos_squares(pred)[0])
 
 
 def replay_loss(ref, pred):
     if 'replay' not in pred:
         return ref.weight.new_zeros(())
     return pred['replay']
-
-
-# The readout of each target, by the optimizer groups of get_param_options. The `lr` of a loss term is the learning
-# rate of its target's readout, and the `lr` of the stage the rate of everything else: the backbone, the energy
-# zeros, the neutral atoms, and every readout whose targets give no lr. The energy readouts give the energy and its
-# derivatives, the readout of the density of states its curves and band edges, the rest of the response (its shared
-# layers too) the charges, dipoles, levels and potentials of the solve, and the replay head the replay. Targets with
-# one readout share its rate. `<group>_lr` in a stage still sets one group, above both.
-READOUT_TARGETS = {
-    'readouts': ('energy_per_atom', 'forces', 'stress'),
-    'dos': ('dos', 'band_gap'),
-    'response': ('dipole', 'dipole_per_atom', 'fermi_level', 'fermi_level_per_atom', 'vacuum_potential',
-                 'fourier_density', 'fourier_potential', 'fourier_magnetization_density'),
-    'replay_head': ('replay',),
-}
-
-
-def readout_learning_rate(train_stage, group):
-    """The learning rate of the optimizer group named `group` in a training stage."""
-    targets = READOUT_TARGETS.get(group.removesuffix('_references'), ())
-    rates = {float(train_stage['loss'][name]['lr']) for name in targets if 'lr' in train_stage['loss'].get(name, {})}
-    if len(rates) > 1:
-        raise ValueError(f"stage {train_stage['name']}: {', '.join(targets)} share one readout, so their loss terms "
-                         "must give the same lr")
-    return rates.pop() if rates else train_stage['lr']
-
-
-def check_learning_rates(train_schedule, groups):
-    """Stop before training at a loss term whose lr no optimizer group takes, or that another one contradicts."""
-    read = {name for group in groups for name in READOUT_TARGETS.get(group.removesuffix('_references'), ())}
-    for train_stage in train_schedule:
-        for group in groups:
-            readout_learning_rate(train_stage, group)
-        for name, options in train_stage['loss'].items():
-            if 'lr' in options and name not in read:
-                raise ValueError(f"stage {train_stage['name']}: `{name}` has no readout of its own here to take an lr")
 
 
 # The targets of the FullRMSE epoch line and error table (error_table), in their order: the name in the epoch line,
@@ -1961,7 +1663,7 @@ class ResponseErrors:
         if output.get('dos_electrons') is not None:
             # every cell with a label: the root mean square error of its states per atom counted from the Fermi
             # level, over the energies of its label
-            squares, observed = dos_count_squares(output)
+            squares, observed = dos_squares(output)
             keep('dos', squares.sqrt(), observed & (batch.dos_weight > 0.))
         if output.get('magnetic_moment_dft') is not None:
             # the total magnetic moment of every cell, per atom

@@ -327,11 +327,9 @@ def get_param_options(model, args):
         # Decay the maps of the response, not its references or its mixture of the layers: the species biases and
         # sources and the biases of its layers are physical levels and offsets, and pulling them to zero is a prior
         # on the gauge, not smoothness; the mixture sets the scale of the features the response is normalized to.
-        # The readout of the density of states has groups of its own, for the lr of its loss terms (READOUT_TARGETS).
-        groups = {"response": [], "response_references": [], "dos": [], "dos_references": []}
+        groups = {"response": [], "response_references": []}
         for name, p in model.response.named_parameters():
-            group = "dos" if name.startswith("dos_readout.") else "response"
-            groups[group if name.endswith("weight") and p.ndim >= 2 else group+"_references"].append(p)
+            groups["response" if name.endswith("weight") and p.ndim >= 2 else "response_references"].append(p)
         for group, params in groups.items():
             param_options["params"].append(
                 {
