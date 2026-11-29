@@ -16,7 +16,7 @@ from .potential_response import (
     FourierMagnetizationDensityError,
     FourierPotentialError,
     replay_loss,
-    weighted_mean_squared_error_band_gap,
+    weighted_mean_squared_error_band_edges,
     weighted_mean_squared_error_dos,
     weighted_mean_squared_error_vacuum_potential,
 )
@@ -272,7 +272,7 @@ _LOSS_FUNCTIONS = {
     "final_terms_fixedpoint_scf_stability": final_terms_fixedpoint_scf_stability,
     "field_features": weighted_mean_squared_error_field_feats,
     "vacuum_potential": weighted_mean_squared_error_vacuum_potential,
-    "band_gap": weighted_mean_squared_error_band_gap,
+    "band_edges": weighted_mean_squared_error_band_edges,
     "dos": weighted_mean_squared_error_dos,
     "fourier_density": FourierDensityError,
     "fourier_potential": FourierPotentialError,

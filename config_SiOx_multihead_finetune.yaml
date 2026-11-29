@@ -6,7 +6,7 @@ heads:
       energy: vasp_free_energy
       external_field: external_field
       fermi_level: vasp_efermi
-      band_gap: vasp_band_gap
+      band_edges: vasp_band_edges
       dos: vasp_dos
       fourier_density: vasp_rho_fftn_shifted
       fourier_potential: vasp_phi_fftn_shifted
@@ -52,9 +52,9 @@ checkpoints_dir: checkpoints
 log_dir: logs
 results_dir: results
 model_dir: models
-foundation_model: /fs/cephfs/data/qm_inorganics/mace_models/MACE-matpes-pbe-omat-ft.model
+foundation_model: /fs/cephfs/data/qm_inorganics/mace_models/MACE-POLAR-1-M.model
 multiheads_finetuning: true
-pt_train_file: matpes_pbe
+pt_train_file: /fs/cephfs/data/qm_inorganics/shuang/electrocatalysis/SiOx_bulk/ml_training/data/replay/pt_train.xyz
 train_schedule:
   0:
     name: heads
@@ -75,7 +75,7 @@ train_schedule:
         weight: 100.0
         smearing_widths: [0.0, 1.5]
       fermi_level: 100.0
-      band_gap: 100.0
+      band_edges: 100.0
       dos: 100.0
       replay: 1.0
   1:
@@ -93,7 +93,7 @@ train_schedule:
         weight: 100.0
         smearing_widths: [0.0, 1.5]
       fermi_level: 100.0
-      band_gap: 100.0
+      band_edges: 100.0
       dos: 100.0
       replay: 1.0
   2:
@@ -111,7 +111,7 @@ train_schedule:
         weight: 100.0
         smearing_widths: [0.0, 1.5]
       fermi_level: 100.0
-      band_gap: 100.0
+      band_edges: 100.0
       dos: 100.0
       replay: 1.0
   3:
@@ -129,7 +129,7 @@ train_schedule:
         weight: 100.0
         smearing_widths: [0.0, 1.5]
       fermi_level: 100.0
-      band_gap: 100.0
+      band_edges: 100.0
       dos: 100.0
       replay: 1.0
   4:
@@ -147,6 +147,6 @@ train_schedule:
         weight: 100.0
         smearing_widths: [0.0, 1.5]
       fermi_level: 100.0
-      band_gap: 100.0
+      band_edges: 100.0
       dos: 100.0
       replay: 1.0

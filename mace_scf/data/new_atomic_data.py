@@ -68,8 +68,8 @@ DOS_STEP = 0.05
 VOLT_KEYS = (
     "vacuum_potential",
     "vacuum_potential_weight",
-    "band_gap",
-    "band_gap_weight",
+    "band_edges",
+    "band_edges_weight",
     "dos",
     "dos_shape",
     "dos_energy",
@@ -104,8 +104,8 @@ class ExtAtomicData(AtomicData):
     hardness: torch.Tensor
     vacuum_potential: torch.Tensor
     vacuum_potential_weight: torch.Tensor
-    band_gap: torch.Tensor
-    band_gap_weight: torch.Tensor
+    band_edges: torch.Tensor  # [1, 2], valence band maximum and conduction band minimum of DFT (eV)
+    band_edges_weight: torch.Tensor
     dos: torch.Tensor
     dos_shape: torch.Tensor
     dos_energy: torch.Tensor
@@ -385,8 +385,8 @@ class ExtAtomicData(AtomicData):
             # field-free: the vacuum potential of the charges, without the applied sawtooth
             vacuum_potential=label("vacuum_potential", 0.0) - applied_sawtooth(config.cell, config.pbc, external_field),
             vacuum_potential_weight=weight("vacuum_potential"),
-            band_gap=label("band_gap", 0.0),
-            band_gap_weight=weight("band_gap"),
+            band_edges=label("band_edges", [0.0, 0.0]).reshape(1, 2),
+            band_edges_weight=weight("band_edges"),
             dos=dos,
             dos_shape=dos_shape,
             dos_energy=dos_energy,

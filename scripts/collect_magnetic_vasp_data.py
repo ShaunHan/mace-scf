@@ -339,22 +339,24 @@ def collect_job(outdir):
     atoms.calc = None
     atoms.set_constraint()
     atoms.arrays["vasp_forces"] = forces
-    # The Fermi level and band gap come from the eigenvalues at zero temperature, so that no smearing changes them.
-    # A neutral cell with a gap above 0.1 eV has its Fermi level in the middle of the gap (VASP's EFERMI = MIDGAP);
-    # a metal or a charged cell keeps VASP's Fermi level and has no gap label. vasp_dos is counted from this level.
+    # The Fermi level and the band edges come from the eigenvalues at zero temperature, so that no smearing changes
+    # them. A neutral cell with a gap above 0.1 eV has its Fermi level in the middle of the gap (VASP's EFERMI =
+    # MIDGAP) and its band edges at the highest occupied and the lowest unoccupied eigenvalue; a metal has both edges
+    # at its Fermi level; a charged cell keeps VASP's Fermi level and has no band edge label. vasp_dos is counted
+    # from this level.
     edges = band_edges(kpoints)
     gapped = abs(charge) < 1e-6 and edges is not None and edges[1] - edges[0] > 0.1
     atoms.info = {
         "config_type": "slab" if slab else "bulk",
         "vasp_free_energy": float(energy),
         "vasp_efermi": 0.5 * (edges[0] + edges[1]) if gapped else fermi,
-        "vasp_band_gap": edges[1] - edges[0] if gapped else 0.0,
+        "vasp_band_edges": np.array([edges[0], edges[1]] if gapped else [fermi, fermi], dtype=float),
         "total_charge": float(charge),
         "counter_charge": float(counter),
         "external_field": external_field,
         "vasp_dipole": dipole,
         "config_dipole_weight": np.eye(3)[axis] if slab else np.zeros(3),
-        "config_band_gap_weight": float(abs(charge) < 1e-6),
+        "config_band_edges_weight": float(abs(charge) < 1e-6),
     }
     if slab:
         atoms.info[f"dipole_correction_{'xyz'[axis]}frac"] = correction

@@ -234,7 +234,7 @@ class AtomicResponse(nn.Module):
     from where the labels reach a metal and an insulator alike. An atom takes or gives charge only through the states
     at its level, so at the start every atom can, and the electrostatic labels find the charges before the band
     labels empty the gaps: a density of states label takes the states out of the gap of an insulator and gives a
-    metal its states at the level, and the band gap label places the two edges.
+    metal its states at the level, and the band edge label places the two edges.
 
     The spin splitting. A model of spin-polarized data gives every atom one more number. Half the states of the atom
     are spin up and half spin down, the same states: those of spin up lie half the splitting lower in energy and
@@ -248,12 +248,19 @@ class AtomicResponse(nn.Module):
     states, the two spins of DFT together.
 
     The splitting moves no charge and no energy: the charges and the energy of the response are those of the states
-    without it. The energy of DFT is stationary in its magnetization, so its forces hold no term from the change of
-    the moments with the positions. A splitting read from the surroundings that entered the energy brought one: the
-    energy fell by half the moment for every eV of splitting, and the forces held half the moment times the
-    gradient of the splitting. In a model of CoMoFeNiCu cells that was -0.42 eV per atom, 0.23 eV per atom apart
-    from cell to cell, and a force of 0.10 eV/A on every atom, which the short-range energy had to cancel, and the
-    energy and force labels pulled on the splitting against the magnetization label.
+    without it, and the moments are read from the states of the minimum like the band edges. The reason is the
+    exchange energy. In spin-polarized DFT the moments make the exchange field themselves. In the Stoner picture a
+    moment m in the field I m that it creates has the exchange energy -I m^2/4, minus a quarter of the splitting
+    times the moment, while the sum of the eigenvalues holds -I m^2/2, minus half the splitting times the moment,
+    and the double-counting term of the DFT energy adds the difference back. Here the splitting is read from the
+    surroundings and does not depend on the moments. A term -splitting*moment/2 would be the energy of a moment in
+    an applied field, twice the exchange energy, and a term -splitting*moment/4 would put the minimum at half the
+    moment: no convex energy has both the moment of the splitting and the exchange energy at its minimum. With one
+    magnetic state for every geometry, the magnetic energy is a function of the geometry like the rest of the energy,
+    and the local energy learns it from the energy and force labels. The -splitting*moment/2 term, in a model of
+    CoMoFeNiCu cells, was -0.42 eV per atom, 0.23 eV per atom apart from cell to cell, and a force of 0.10 eV/A on
+    every atom, which the local energy had to cancel, and the energy and force labels pulled on the splitting
+    against the magnetization label.
     """
 
     def __init__(self, num_scalars, num_vectors, num_layers, num_elements, num_sources, energy_range=ENERGY_RANGE,
@@ -408,7 +415,7 @@ class AtomicResponse(nn.Module):
         energy grid) are those of the ground state, its potential held fixed, as the eigenvalues of DFT are those of
         its ground-state Hamiltonian, so an edge is the Fermi level the cell would reach by giving away or taking up
         count electrons with its potentials held. Every state counts, those of the bands and those of the
-        backgrounds: the states a gap keeps move the edges, so the band gap loss sees them and takes them out. The
+        backgrounds: the states a gap keeps move the edges, so the band edge loss sees them and takes them out. The
         count rises monotonically with the distance from the Fermi level, so each distance is the root of a
         monotone function, which Newton steps kept inside a bracket find.
         One differentiable Newton step at the root gives the derivative in the coefficients, levels, openings and
@@ -1094,7 +1101,7 @@ class PotentialResponse(ScaleShiftMACE):
             # the total moment of the label, its mode k = 0
             output['magnetic_moment_dft'] = (output['fourier_magnetization_density_dft'][:, 0, 0]*space.volume
                                              / space.ngrid)
-        labelled = data.get('band_gap_weight')
+        labelled = data.get('band_edges_weight')
         labelled = labelled is not None and bool((labelled > 0).any())
         spectrum = data.get('dos')
         spectrum = spectrum is not None and spectrum.numel() > 0
@@ -1118,11 +1125,10 @@ class PotentialResponse(ScaleShiftMACE):
                 # For the band labels the states are read from where the Fermi level of the label lies in the
                 # states of the model (it lies below that of the model by their difference, held; a frame without
                 # a Fermi level label keeps the Fermi level of the model). The labels then speak of the states
-                # alone: an insulator has none within half its gap of that level, a metal has states at it. The
-                # Fermi level of the model enters neither, and its own label trains it. Read from the Fermi level
-                # of the model, a band label and a Fermi level off its label are traded against each other: the
-                # bands of an insulator follow the wrong level, or a metal is told to empty the states between the
-                # two levels.
+                # alone, and the Fermi level of the model, which its own label trains, enters neither. Read from
+                # the Fermi level of the model, a band label and a Fermi level off its label are traded against
+                # each other: a level that has slipped into a band reads a gap near zero, and the band edge loss
+                # would move the bands instead of the level.
                 known = torch.zeros_like(fermi_level, dtype=torch.bool)
                 apart = torch.zeros_like(fermi_level)
                 if data.get('fermi_level') is not None and data.get('fermi_level_weight') is not None:
@@ -1131,9 +1137,12 @@ class PotentialResponse(ScaleShiftMACE):
                                         apart)
                 placed = aligned+apart[:, None]*space.present
             if labelled:
-                # the two band edges, for the band gap loss
-                output['band_edge_distances_at_label'] = torch.stack(self.response.band_edges(
-                    response[2], placed, opening, background, space.present, count, splitting), -1)
+                # the two band edges, for the band edge loss: the valence band maximum and the conduction band
+                # minimum of the model on the energy scale of the labels, read from the Fermi level of the label
+                lower, upper = self.response.band_edges(response[2], placed, opening, background, space.present,
+                                                        count, splitting)
+                level = (fermi_level-apart).detach()
+                output['band_edges_at_label'] = torch.stack((level-lower, level+upper), -1)
             if spectrum:
                 # The density of states label is the total density of states of the cell, the eigenvalues of DFT
                 # counted from its Fermi level. At every energy E of the states of the model, the model and the
@@ -1313,7 +1322,7 @@ def hats(k2, cutoff, knots):
 
 def band_edge_readings(dataset, width):
     """What reads the band gap of DFT from its own states, per gapped frame with a density of states label: the
-    volume of its cell, its band gap label, and the holes and the electrons that its states, smoothed by width like
+    volume of its cell, the band gap of its band edge label, and the holes and the electrons that its states, smoothed by width like
     the states of the model and counted from the Fermi level of the label as the density of states loss counts them
     (label_electrons), hold up to each distance from the Fermi level.
 
@@ -1322,7 +1331,8 @@ def band_edge_readings(dataset, width):
     frames = []
     for data in dataset:
         shape = getattr(data, 'dos_shape', None)
-        if shape is None or int(shape[0]) == 0 or float(data.band_gap_weight) <= 0. or float(data.band_gap) <= 0.:
+        gap = float(data.band_edges.reshape(-1)[1]-data.band_edges.reshape(-1)[0])
+        if shape is None or int(shape[0]) == 0 or float(data.band_edges_weight) <= 0. or gap <= 0.:
             continue
         rows, bins = (int(n) for n in shape)
         states, energy = data.dos.reshape(rows, bins).double().sum(0), data.dos_energy.double()
@@ -1338,7 +1348,7 @@ def band_edge_readings(dataset, width):
         electrons, holes = ((sign*(held*(gaussian_step((sign*distance[:, None]-energy)/width)
                                          - gaussian_step(-energy/width))).sum(-1)+ramp).numpy() for sign in (1., -1.))
         volume = abs(float(torch.linalg.det(data.cell.reshape(3, 3).double())))
-        frames.append((volume, float(data.band_gap), holes, electrons, distance.numpy()))
+        frames.append((volume, gap, holes, electrons, distance.numpy()))
     return frames
 
 
@@ -1518,16 +1528,23 @@ def weighted_mean_squared_error_vacuum_potential(ref, pred):
     return torch.mean(configs_weight*torch.square(ref['vacuum_potential']-pred['vacuum_potential']))
 
 
-def weighted_mean_squared_error_band_gap(ref, pred):
-    # band_edge_distances_at_label: [n_graphs, 2], how far the valence band maximum lies below and the conduction
-    # band minimum above the Fermi level of the label in the states of the model (forward), predicted for batches
-    # with band gap labels only; a frame without a Fermi level label has them from the Fermi level of the model. The
-    # Fermi level label of a cell with a gap is the middle of its gap (zero smearing), so both band edges of DFT lie
-    # half the band gap label from it, and those of a metal at it. The loss is the squared error of the two edges.
-    if pred.get('band_edge_distances_at_label') is None:
+def weighted_mean_squared_error_band_edges(ref, pred):
+    # band_edges_at_label: [n_graphs, 2], the valence band maximum and the conduction band minimum of the model on
+    # the energy scale of the labels (forward), predicted for batches with band edge labels only: read from the Fermi
+    # level of the label, or from that of the model in a frame without one. The label holds those of DFT, the highest
+    # occupied and the lowest unoccupied Kohn-Sham eigenvalue at zero temperature, both at the Fermi level in a
+    # metal.
+    # The loss is the squared error of the band edges, a pair of levels, as the force loss is the squared error of a
+    # force, a vector of three components: the distance of the two edges is the band gap, and where they lie aligns
+    # the bands with the Fermi level. A loss on the band gap alone drops the alignment, which the density of states
+    # loss, a count error per atom over hundreds of energies, restores only slowly. Trained on the band gap alone, a
+    # fresh response on the frozen backbone of a SiOx model placed the band edges of its validation cells 287 and
+    # 372 meV from those of DFT after four epochs, against 143 and 181 meV with this loss: the bands of wide-gap
+    # silica followed the Fermi level error of their cell, by up to 1.1 eV.
+    if pred.get('band_edges_at_label') is None:
         return ref.weight.new_zeros(())
-    error = pred['band_edge_distances_at_label']-.5*ref['band_gap'][:, None]
-    return torch.mean(ref.weight*ref.band_gap_weight*error.square().sum(-1))
+    error = pred['band_edges_at_label']-ref['band_edges'].reshape(-1, 2)
+    return torch.mean(ref.weight*ref.band_edges_weight*error.square().sum(-1))
 
 
 def dos_squares(pred):
@@ -1547,7 +1564,7 @@ def weighted_mean_squared_error_dos(ref, pred):
     # up to an energy is the charge per atom the cell would take up if its Fermi level moved there with its
     # potentials held, what the charges of the model are made of. Every energy weighs the same, so the loss is that
     # of the bands, hundreds of states. Whether a cell is a metal and how wide its gap is are a few states at the
-    # Fermi level and at the band edges, thousandths of a band, which this loss does not see: the band gap loss
+    # Fermi level and at the band edges, thousandths of a band, which this loss does not see: the band edge loss
     # trains the two edges on the eigenvalues themselves.
     if pred.get('dos_electrons') is None:
         return ref.weight.new_zeros(())
@@ -1583,7 +1600,10 @@ FULL_RMSE = (
     ('EF', 'EF / meV', 'meV', 1, 'rmse_fermi_level', ('fermi_level', 'fermi_level_per_atom')),
     ('WF', 'WF / meV', 'meV', 1, 'rmse_work_function', ('vacuum_potential',)),
     ('ESPvac', 'ESPvac / mV', 'mV', 1, 'rmse_vacuum_potential', ('vacuum_potential',)),
-    ('Eg', 'Eg / meV', 'meV', 1, 'rmse_band_gap', ('band_gap', 'dos')),
+    # the trained band edges of the model's own ground state, the root mean square over the valence band maximum and
+    # the conduction band minimum of every cell with a label; then the band gap, validated like the work function
+    ('VBM_CBM', 'VBM_CBM / meV', 'meV', 1, 'rmse_band_edges', ('band_edges',)),
+    ('Eg', 'Eg / meV', 'meV', 1, 'rmse_band_gap', ('band_edges', 'dos')),
     ('DOS', 'DOS / me / atom', 'me', 1, 'rmse_dos', ('dos',)),
 )
 
@@ -1676,7 +1696,7 @@ class ResponseErrors:
         self.numbers = getattr(model, 'atomic_numbers', None)
         self.smearing_widths = fourier_smearing_widths(loss_fn)
         self.deltas = {key: [] for key in ('energy', 'fermi_level', 'vacuum_potential', 'work_function', 'band_gap',
-                                           'dos', 'magnetic_moment')}
+                                           'band_edges', 'dos', 'magnetic_moment')}
         self.frames = {key: [] for key in ('energy', 'fermi_level', 'work_function', 'band_gap')}
         self.fourier = {}
 
@@ -1699,7 +1719,12 @@ class ResponseErrors:
             keep('work_function', batch.vacuum_potential-batch.fermi_level-output['vacuum_potential']
                  + output['fermi_level'], observed & (batch.fermi_level_weight > 0.))
         if output.get('band_gap') is not None:
-            keep('band_gap', batch.band_gap-output['band_gap'], batch.band_gap_weight > 0.)
+            # the band gap and both band edges of the model's own ground state against the band edge label
+            edges = batch.band_edges.reshape(-1, 2)
+            observed = batch.band_edges_weight > 0.
+            keep('band_gap', edges[:, 1]-edges[:, 0]-output['band_gap'], observed)
+            keep('band_edges', edges-torch.stack((output['valence_band_maximum'], output['conduction_band_minimum']),
+                                                 -1), observed)
         if output.get('dos_electrons') is not None:
             # every cell with a label: the root mean square error of its states per atom counted from the Fermi
             # level, over the energies of its label
