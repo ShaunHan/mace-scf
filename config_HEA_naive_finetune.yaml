@@ -57,7 +57,7 @@ checkpoints_dir: checkpoints
 log_dir: logs
 results_dir: results
 model_dir: models
-foundation_model: /fs/cephfs/data/qm_inorganics/mace_models/MACE-matpes-pbe-omat-ft.model
+foundation_model: /fs/cephfs/data/qm_inorganics/mace_models/MACE-POLAR-1-M.model
 multiheads_finetuning: false
 train_schedule:
   0:
