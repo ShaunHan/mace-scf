@@ -20,7 +20,7 @@ from mace_scf.electrostatics.loss import WeightedLoss
 
 def build_potential_response(args, model_config, train_loader, atomic_energies):
     reserve_solvers(args.device)
-    foundation = None
+    foundation, vector_layers = None, None
     if args.foundation_model:
         foundation = torch.load(args.foundation_model, map_location='cpu', weights_only=False)
         foundation = foundation.to(dtype=torch.get_default_dtype())
@@ -30,6 +30,10 @@ def build_potential_response(args, model_config, train_loader, atomic_energies):
             raise ValueError('Select one head of the foundation model first')
         model_config.update(hidden_irreps=o3.Irreps(str(foundation.products[0].linear.irreps_out)),
                             num_interactions=len(foundation.interactions))
+        # A foundation model of plain MACE (MACE-MP, MATPES, OMAT) keeps scalars alone in its last layer: the
+        # response reads its vectors from the layers that have them.
+        vector_layers = sum(o3.Irrep('1o') in [ir for _, ir in o3.Irreps(str(product.linear.irreps_out))]
+                            for product in foundation.products)
         mean, std = 0., 1.
     elif args.scaling == 'no_scaling':
         # the energy zeros of condition_energy take the mean
@@ -48,6 +52,7 @@ def build_potential_response(args, model_config, train_loader, atomic_energies):
         # A magnetization density label in the info_keys makes the model one of spin-polarized data.
         spin_polarized=any('fourier_magnetization_density' in head.get('info_keys', {})
                            for head in args.heads.values()),
+        vector_layers=vector_layers,
     ).to(args.device)
     if foundation is not None:
         adopt_foundation(model, foundation)
@@ -81,7 +86,13 @@ def adopt_foundation(model, foundation):
                  'readouts', 'scale_shift'):
         setattr(model, name, deepcopy(getattr(foundation, name)).to(device))
     model.radial_embedding.requires_grad_(False)
-    logging.info(f'Foundation backbone and energy readouts adopted, {len(source)} elements')
+    # the screened nuclear repulsion of the foundation, if it has one, and none of the model's own otherwise
+    model.pair_repulsion = bool(getattr(foundation, 'pair_repulsion', False))
+    if model.pair_repulsion:
+        model.pair_repulsion_fn = deepcopy(foundation.pair_repulsion_fn).to(device)
+    model.read_layers()
+    logging.info(f'Foundation backbone and energy readouts adopted, {len(source)} elements'
+                 + (', with its pair repulsion' if model.pair_repulsion else ''))
 
 
 def starting_errors(model, loader, device, forces=False):
@@ -211,8 +222,11 @@ def accelerate_backbone(model, device):
                     use_agnostic_product=getattr(product, 'use_agnostic_product', False), use_reduced_cg=reduced,
                     cueq_config=config))
             target.to(device=device, dtype=dtype)
-            transfer_weights(source, target, o3.Irreps(str(source.products[0].linear.irreps_out)).lmax,
-                             correlation, len(source.products), reduced, True)
+            # MACE-POLAR keeps every irrep in its last layer, a foundation model of plain MACE scalars alone
+            first, last = (o3.Irreps(str(product.linear.irreps_out)) for product in (source.products[0],
+                                                                                    source.products[-1]))
+            transfer_weights(source, target, first.lmax, correlation, len(source.products), reduced,
+                             len(last) == len(first))
             if torch.device(device).type == 'cuda':
                 for interaction in target.interactions:
                     interaction.conv_tp = FusedConvolution(interaction.conv_tp, dtype).to(device)
@@ -309,22 +323,37 @@ class Replay:
         return self.loss_fn(ref=batch, pred=output)
 
 
-def install_replay_head(model, foundation, args):
-    """The MACE-POLAR foundation as a second head on the shared backbone.
-
-    Its labels are its own energies and forces on the frames of pt_train_file, computed once before training,
-    so the replay keeps the foundation where the MACE-VOLT data says nothing.
+def replay_frames(args):
+    """The frames of the replay: the structures of the file pt_train_file, or those of one of MACE's replay sets,
+    named as in MACE (mp, matpes_pbe, matpes_r2scan, omat). MACE downloads a named set once to its cache and selects
+    num_samples_pt frames of it with filter_type_pt and subselect_pt, as in its own multihead finetuning.
     """
-    if foundation is None or not hasattr(foundation, 'field_dependent_charges_maps'):
-        raise ValueError('multiheads_finetuning needs a MACE-POLAR foundation_model')
+    if args.pt_train_file not in ('mp', 'matpes_pbe', 'matpes_r2scan', 'omat'):
+        return ase.io.read(args.pt_train_file, index=':')
+    from mace.tools.multihead_tools import HeadConfig, assemble_replay_data
+    head = HeadConfig(head_name='pt_head', key_specification=data.KeySpecification.from_defaults().update(
+        info_keys={'energy': 'energy', 'stress': 'stress'}, arrays_keys={'forces': 'forces'}))
+    assemble_replay_data(args.pt_train_file, args, head, args.name)
+    return ase.io.read(f'mp_finetuning-{args.name}.xyz', index=':')
+
+
+def install_replay_head(model, foundation, args):
+    """The foundation as a second head on the shared backbone: MACE-POLAR, or a foundation model of plain MACE.
+
+    Its labels are its own energies and forces on the frames of the replay (replay_frames), computed once before
+    training, so the replay keeps the foundation where the MACE-VOLT data says nothing. The frames need no labels.
+    """
+    if foundation is None:
+        raise ValueError('multiheads_finetuning needs a foundation_model')
     head = deepcopy(foundation).to(args.device)
-    compatible_electrostatics(head)
+    if hasattr(head, 'field_dependent_charges_maps'):
+        compatible_electrostatics(head)
     keys = data.KeySpecification(info_keys={'total_charge': 'charge', 'total_spin': 'spin',
                                             'external_field': 'external_field'}, arrays_keys={})
     table = AtomicNumberTable(head.atomic_numbers.tolist())
     graphs = [torch_geometric.data.Data.from_dict(dict(data.AtomicData.from_config(
         data.config_from_atoms(atoms, key_specification=keys), z_table=table, cutoff=float(head.r_max),
-        heads=head.heads).to_dict(), num_nodes=len(atoms))) for atoms in ase.io.iread(args.pt_train_file, index=':')]
+        heads=head.heads).to_dict(), num_nodes=len(atoms))) for atoms in replay_frames(args)]
     if args.num_samples_pt and len(graphs) > args.num_samples_pt:
         chosen = np.random.default_rng(args.seed).choice(len(graphs), args.num_samples_pt, replace=False)
         graphs = [graphs[i] for i in chosen]

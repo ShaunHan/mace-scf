@@ -7,7 +7,6 @@ heads:
       dipole: vasp_dipole
       external_field: external_field
       fermi_level: vasp_efermi
-      vacuum_potential: vasp_vacuum_potential
       band_gap: vasp_band_gap
       dos: vasp_dos
       fourier_density: vasp_rho_fftn_shifted
@@ -58,9 +57,9 @@ checkpoints_dir: checkpoints
 log_dir: logs
 results_dir: results
 model_dir: models
-foundation_model: /fs/cephfs/data/qm_inorganics/mace_models/MACE-POLAR-1-M.model
+foundation_model: /fs/cephfs/data/qm_inorganics/mace_models/MACE-matpes-pbe-omat-ft.model
 multiheads_finetuning: true
-pt_train_file: /fs/cephfs/data/qm_inorganics/shuang/spd_paper/Co0.25Mo0.45Fe0.1Ni0.1Cu0.1/ml_training/data/replay/pt_train.xyz
+pt_train_file: matpes_pbe
 train_schedule:
   0:
     name: heads
@@ -73,7 +72,7 @@ train_schedule:
     products_lr: 0.0
     loss:
       energy_per_atom: 100.0
-      forces: 500.0
+      forces: 1000.0
       dipole: 10.0
       fourier_density:
         weight: 10.0
@@ -84,7 +83,6 @@ train_schedule:
       fourier_magnetization_density:
         weight: 10.0
         smearing_widths: [1.0]
-      vacuum_potential: 100.0
       fermi_level: 100.0
       dos: 100.0
       replay: 1.0
@@ -95,7 +93,7 @@ train_schedule:
     lr: 0.001
     loss:
       energy_per_atom: 100.0
-      forces: 500.0
+      forces: 1000.0
       dipole: 10.0
       fourier_density:
         weight: 10.0
@@ -106,7 +104,6 @@ train_schedule:
       fourier_magnetization_density:
         weight: 10.0
         smearing_widths: [1.0]
-      vacuum_potential: 100.0
       fermi_level: 100.0
       dos: 100.0
       replay: 1.0
@@ -116,8 +113,8 @@ train_schedule:
     end: 149
     lr: 0.001
     loss:
-      energy_per_atom: 100.0
-      forces: 500.0
+      energy_per_atom: 500.0
+      forces: 1000.0
       dipole: 100.0
       fourier_density:
         weight: 100.0
@@ -128,7 +125,6 @@ train_schedule:
       fourier_magnetization_density:
         weight: 10.0
         smearing_widths: [1.0]
-      vacuum_potential: 100.0
       fermi_level: 100.0
       dos: 100.0
       replay: 1.0
@@ -138,8 +134,8 @@ train_schedule:
     end: 249
     lr: 0.001
     loss:
-      energy_per_atom: 500.0
-      forces: 500.0
+      energy_per_atom: 1000.0
+      forces: 1000.0
       dipole: 500.0
       fourier_density:
         weight: 100.0
@@ -150,7 +146,6 @@ train_schedule:
       fourier_magnetization_density:
         weight: 10.0
         smearing_widths: [1.0]
-      vacuum_potential: 100.0
       fermi_level: 100.0
       dos: 100.0
       replay: 1.0
@@ -161,7 +156,7 @@ train_schedule:
     lr: 0.0005
     loss:
       energy_per_atom: 1000.0
-      forces: 500.0
+      forces: 1000.0
       dipole: 500.0
       fourier_density:
         weight: 100.0
@@ -172,7 +167,6 @@ train_schedule:
       fourier_magnetization_density:
         weight: 10.0
         smearing_widths: [1.0]
-      vacuum_potential: 100.0
       fermi_level: 100.0
       dos: 100.0
       replay: 1.0

@@ -16,15 +16,25 @@ from torch import nn
 from torch.nn import functional as F
 
 RESPONSE_SCALE = .02
-# A background density of states (e/V per atom) at all energies, so that every charge has one finite level.
+# The least background density of states (e/V) of an atom, so that every charge has one finite level.
 DOS_FLOOR = 1.e-5
+# The background density of states (e/V) of every atom at the start (AtomicResponse): a thousandth of DOS_START, so
+# the bands hold the charges of the start and the band edges of an insulator are those of its bands, and ten times
+# DOS_FLOOR, so the background answers its readout from the first step.
+BACKGROUND_START = 1.e-4
+# The background density of states (e/V) per unit of its readout. A step of the optimizer moves a readout by about
+# the learning rate times the features, 1e-2 to 1e-1. At RESPONSE_SCALE that is 1e-3 e/V on every atom at every
+# step, which holds the band edge count inside the gap of an insulator (SiOx band gaps of a new response 282 meV off
+# after four epochs, 194 without a background); at this scale it is 1e-5 to 1e-4 e/V.
+BACKGROUND_SCALE = 1.e-3
 # The density of states of every atom at the start (e/V), the same at every energy and for every element. It is of
 # the order of 1/U, U = 5.4 V/e the Coulomb energy of a charge of the density width 1.5 A, where the states and the
 # Coulomb energy resist a charge alike: far fewer states at the level make an insulator, far more a metal.
 DOS_START = .1
 # The energies of the density of states of an atom reach ENERGY_RANGE (eV) to either side of its neutral level.
 # The band edges of an insulator lie about half its gap from the levels of its atoms, and the levels move by
-# volts with the potential, so the range holds band gaps up to about 15 eV. Beyond it an atom has DOS_FLOOR alone.
+# volts with the potential, so the range holds band gaps up to about 15 eV. Beyond it an atom has its background
+# alone.
 ENERGY_RANGE = 10.
 # The width (eV) of the Gaussian with which the states of an atom are smeared, and the spacing of their energies.
 # It is the smearing with which the states are occupied: an atom takes or gives charge across a band edge over about
@@ -41,8 +51,8 @@ BAND_EDGE_ELECTRONS = 1.
 # The band edge count per volume (e/A^3) of a model whose training data have no density of states label to take it
 # from, between the counts measured on silicon and silica (6e-5) and on water (9e-5).
 BAND_EDGE_DENSITY = 7.5e-5
-# The most terms (cells x counts x atoms x energies) that one evaluation of the counted states holds at once.
-COUNT_TERMS = 2**22
+# The energy spacings beyond which a Gaussian step is one or zero: gaussian_step(-6) = 1e-17 (passed_states).
+REACH = 6
 # Gaussian tails below exp(-TAIL) are dropped from the exact sums of the counter charge.
 TAIL = 36.
 # Form factors of the neutral atoms, P_Z(k)/K on a uniform grid in k (1/A).
@@ -135,51 +145,53 @@ def vector_harmonics(vector, order):
     return vector if order <= 1 else torch.cat((vector, solid_harmonics(order, vector)[..., 4:]), -1)
 
 
-def held_states(band, place, mask, shift, width):
-    """The states (e) every cell passes when the levels of its atoms move by shift (cells, M), and its states (e/V)
-    at the moved levels: band (cells, atoms, energies) the states of the atoms on their energies, of that width,
-    place (cells, atoms, energies) the level of every atom from each of its energies (AtomicResponse.places), mask
-    the atoms present. Returns two (cells, M)."""
-    x0 = (place/width)[:, None]
-    x = x0+shift[..., None, None]/width
-    weights = band[:, None]*mask[:, None, :, None]
-    return (weights*(gaussian_step(x)-gaussian_step(x0))).sum((-1, -2))*width, (weights*gaussian(x)).sum((-1, -2))
+def passed_states(band, place, moves, width, runs):
+    """The states (e) every atom passes when its level moves by `moves` energy spacings, and its states (e/V) at the
+    moved level: band (..., atoms, energies) its states on its energies, place (..., atoms, energies) its level from
+    each of them (AtomicResponse.places), moves whole spacings (K,) or any (..., 1, K). Returns two (..., atoms, K).
 
+    The energies of an atom come in `runs` runs of equal length, each evenly spaced by width: the lower and the upper
+    half of its grid, and those of each spin. State b of a run is passed by the Gaussian step at v - b, v the moved
+    level from the first energy of the run in spacings. The step is one more than REACH spacings above the level and
+    zero more than REACH below, to 1e-17, so the states of a run below the level are a running sum and only the
+    2 REACH states around the level need their steps: two dozen terms per atom and move, where a step for every
+    state at every move was most of the time of a training step.
+    """
+    size = band.shape[-1]//runs
+    band = band.reshape(*band.shape[:-1], runs, size)
+    first = place.reshape(*place.shape[:-1], runs, size)[..., :1]/width
+    running, padded = F.pad(band.cumsum(-1), (1, 0)), F.pad(band, (1, 1))
 
-class HeldStates(torch.autograd.Function):
-    """held_states' passed states, differentiable in band and place. The backward recomputes the steps and Gaussians
-    in parts of `part` shifts, so the graph keeps no (cells, M, atoms, energies) tensor."""
-
-    @staticmethod
-    def forward(ctx, band, place, mask, shift, width, part):
-        ctx.save_for_backward(band, place, mask, shift)
-        ctx.width, ctx.part = width, part
-        return torch.cat([held_states(band, place, mask, piece, width)[0] for piece in shift.split(part, -1)], -1)
-
-    @staticmethod
-    def backward(ctx, grad):
-        band, place, mask, shift = ctx.saved_tensors
-        width = ctx.width
-        x0 = (place/width)[:, None]
-        grad_band, grad_place = torch.zeros_like(band), torch.zeros_like(place)
-        for piece, weight in zip(shift.split(ctx.part, -1), grad.split(ctx.part, -1)):
-            x = x0+piece[..., None, None]/width
-            scale = weight[..., None, None]*mask[:, None, :, None]
-            grad_band = grad_band+width*(scale*(gaussian_step(x)-gaussian_step(x0))).sum(1)
-            grad_place = grad_place+(scale*band[:, None]*(gaussian(x)-gaussian(x0))).sum(1)
-        return grad_band, grad_place, None, None, None, None
+    def read(whole, fraction):
+        steps = running.gather(-1, (whole-REACH+1).clamp(0, size))
+        states = torch.zeros_like(steps)
+        for d in range(-REACH, REACH):
+            near = padded.gather(-1, (whole-d).clamp(-1, size)+1)
+            steps = steps+gaussian_step(fraction+d)*near
+            states = states+gaussian(fraction+d)*near
+        return steps, states
+    base = torch.floor(first)
+    start = read(base.long(), first-base)[0]
+    if moves.is_floating_point():
+        level = first+moves.unsqueeze(-2)
+        whole = torch.floor(level)
+        steps, states = read(whole.long(), level-whole)
+    else:
+        steps, states = read(base.long()+moves, first-base)
+    return ((steps-start)*width).sum(-2), states.sum(-2)
 
 
 class AtomicResponse(nn.Module):
-    """The response of every atom: its bias (neutral level), density of states on an energy grid, band offset and
-    band opening, dd_dE, d0 and local amplitudes, and in a model of spin-polarized data its spin splitting.
+    """The response of every atom: its bias (neutral level), density of states on an energy grid, band offset, band
+    opening and background, dd_dE, d0 and local amplitudes, and in a model of spin-polarized data its spin splitting.
 
-    It reads a learned mixture of the scalars and vectors of all num_layers layers, as wide as one layer. The
+    It reads a learned mixture of the scalars of all num_layers layers and of the vectors of the vector_layers
+    layers that have them (all of them unless given), as wide as one layer. The
     multipoles of the atom reach order max_l and its local amplitudes order completion_max_l. Every order l >= 1 has
     a permanent moment d0 and a response dd_dE, the moment per field projection of that order in units of the
     density width: for l = 1 dd_dE times the density width squared is the dipole per field. d0 and the amplitudes of
     order l >= 1 are gated sums of the order l solid harmonics of the vector channels. The density of states is a
-    sum of Gaussian bumps of the smearing width on [-energy_range, energy_range] eV over a background of DOS_FLOOR.
+    sum of Gaussian bumps of the smearing width on [-energy_range, energy_range] eV over the background of the atom.
 
     The energies of the states. The density of states of an atom is drawn on the axis of the electrostatic potential
     at the atom: its shape on the energy grid, and its band offset, how far up that axis the grid sits. A state is at
@@ -200,6 +212,24 @@ class AtomicResponse(nn.Module):
     features of a trained SiOx model read the band gaps of silica to 343 meV after six epochs without it and to
     211 meV with it. It is zero at the start and of either sign: a negative opening lets the two halves overlap.
 
+    The background. Besides its bands an atom has a density of states that is the same at every energy, its
+    background, read from its surroundings: the states an atom keeps in its gap, as at a defect, at a radical or at
+    the surface of a film. They are states like those of the bands: they hold charge, they set the Fermi level of a
+    cell that has no band at it, and they count in the band edges and in the density of states, where the band gap
+    label of an insulator takes them out. The background is sqrt(DOS_FLOOR^2 + r^2) of a readout r: never below
+    DOS_FLOOR, and its derivative in r does not fade as it falls, as that of a softplus or an exponential does.
+    The readout has its own scale, BACKGROUND_SCALE: a derivative that does not fade also lets every step of the
+    optimizer move the background of every atom, and at the scale of the bands those moves alone fill the gaps.
+
+    Why an atom needs it. Charge reaches an atom only through the states between its neutral level and its level.
+    With both inside a gap it has none, wherever in the gap they lie, so no label moves them: the atom stays
+    neutral. The band opening empties a gap of every state of the bands, and in a training from scratch the gap of
+    water opens before the features tell the atoms of a water film that DFT charges (by half an electron on the
+    IrO2 slabs with adsorbed O2) from those of bulk water. The work function of those slabs then stayed 2 V off
+    through all 300 epochs of a scratch training. With water gapped from the first step on a trained backbone, two
+    such slabs were still 4.3 and 3.7 V off after 12 epochs without the background and 0.1 and 0.4 V with it:
+    through its background an atom is still asked for its charge, and where it takes one its background grows.
+
     The start of the density of states: DOS_START at every energy of every atom, no gap and no band edge built in,
     from where the labels reach a metal and an insulator alike. An atom takes or gives charge only through the states
     at its level, so at the start every atom can, and the electrostatic labels find the charges before the band
@@ -209,22 +239,31 @@ class AtomicResponse(nn.Module):
     The spin splitting. A model of spin-polarized data gives every atom one more number. Half the states of the atom
     are spin up and half spin down, the same states: those of spin up lie half the splitting lower in energy and
     those of spin down half higher, as the exchange field of spin-polarized DFT moves the two apart, and both fill to
-    the one Fermi level of the cell. The charge of the atom is that of its two spins together. Its magnetic moment,
-    its spin-up minus its spin-down electrons, is half its states within half the splitting of its level: an atom of
-    a metal has a moment in proportion to its states at the Fermi level, an atom without states there has none
-    however it is split, and a half-filled state narrower than the splitting is all moment. The splitting is read
-    from the surroundings of the atom like its bias, zero at the start and of either sign, so the energy keeps its
-    one minimum and the solve is the same; with every splitting zero the model is the one without spin. The
-    magnetization density label trains it, and its sign follows the label, whose total moment is not negative. The
-    density of states label, the two spins of DFT together, sees the split states.
+    the one Fermi level of the cell. The magnetic moment of the atom, its spin-up minus its spin-down electrons, is
+    half its states within half the splitting of its level: an atom of a metal has a moment in proportion to its
+    states at the Fermi level, an atom without states there has none however it is split, and a half-filled state
+    narrower than the splitting is all moment. The splitting is read from the surroundings of the atom like its bias,
+    zero at the start and of either sign. The magnetization density label trains it, and its sign follows the
+    label, whose total moment is not negative. The band edges and the density of states are those of the split
+    states, the two spins of DFT together.
+
+    The splitting moves no charge and no energy: the charges and the energy of the response are those of the states
+    without it. The energy of DFT is stationary in its magnetization, so its forces hold no term from the change of
+    the moments with the positions. A splitting read from the surroundings that entered the energy brought one: the
+    energy fell by half the moment for every eV of splitting, and the forces held half the moment times the
+    gradient of the splitting. In a model of CoMoFeNiCu cells that was -0.42 eV per atom, 0.23 eV per atom apart
+    from cell to cell, and a force of 0.10 eV/A on every atom, which the short-range energy had to cancel, and the
+    energy and force labels pulled on the splitting against the magnetization label.
     """
 
     def __init__(self, num_scalars, num_vectors, num_layers, num_elements, num_sources, energy_range=ENERGY_RANGE,
-                 smearing_width=RESOLUTION, width=64, max_l=1, completion_max_l=1, spin_polarized=False):
+                 smearing_width=RESOLUTION, width=64, max_l=1, completion_max_l=1, spin_polarized=False,
+                 vector_layers=None):
         super().__init__()
         # The mixture maps every layer linearly and sums them, normalized like an e3nn linear map of one layer.
         self.mixer_scalar = nn.Parameter(torch.randn(num_layers*num_scalars, num_scalars))
-        self.mixer_vector = nn.Parameter(torch.randn(num_layers*num_vectors, num_vectors))
+        self.mixer_vector = nn.Parameter(torch.randn(
+            (num_layers if vector_layers is None else vector_layers)*num_vectors, num_vectors))
         self.max_l, self.completion_max_l = int(max_l), int(completion_max_l)
         self.vector_width = min(16, max(4, num_vectors))
         self.num_sources = num_sources
@@ -249,6 +288,7 @@ class AtomicResponse(nn.Module):
         self.band_offset_readout = nn.Linear(width, 1, bias=False)
         self.species_band_opening = nn.Parameter(torch.zeros(num_elements))
         self.band_opening_readout = nn.Linear(width, 1, bias=False)
+        self.background_readout = nn.Linear(width, 1)
         # The spin splitting of a model of spin-polarized data, by element and as a linear map of the hidden features.
         self.spin_polarized = bool(spin_polarized)
         if self.spin_polarized:
@@ -261,13 +301,14 @@ class AtomicResponse(nn.Module):
         self.local_source_vectors = nn.ModuleList(nn.Linear(self.vector_width, num_sources, bias=False)
                                                   for _ in range(self.completion_max_l))
         for layer in (self.bias_readout, self.d0_readout, self.dd_dE_readout, self.dos_readout,
-                      self.band_offset_readout, self.band_opening_readout, self.local_source_scalar,
-                      *self.local_source_vectors):
+                      self.band_offset_readout, self.band_opening_readout, self.background_readout,
+                      self.local_source_scalar, *self.local_source_vectors):
             nn.init.zeros_(layer.weight)
             if layer.bias is not None:
                 nn.init.zeros_(layer.bias)
         # every atom starts with DOS_START at every energy
         nn.init.constant_(self.dos_readout.bias, math.log(math.expm1(DOS_START)))
+        nn.init.constant_(self.background_readout.bias, BACKGROUND_START/BACKGROUND_SCALE)
         self.register_buffer('scalar_unit', torch.ones(num_scalars))
         self.register_buffer('vector_unit', torch.ones(num_vectors))
 
@@ -289,6 +330,7 @@ class AtomicResponse(nn.Module):
         coefficients = F.softplus(self.dos_readout(hidden))*mask[..., None]
         band_offset = (attrs@self.species_band_offset+self.band_offset_readout(hidden)[..., 0])*mask
         band_opening = (attrs@self.species_band_opening+self.band_opening_readout(hidden)[..., 0])*mask
+        background = torch.sqrt(DOS_FLOOR**2+(BACKGROUND_SCALE*self.background_readout(hidden)[..., 0]).square())*mask
         harmonics = vector_harmonics(vector, max(self.max_l, self.completion_max_l))
         gates = self.d0_readout(hidden).reshape(*hidden.shape[:-1], self.max_l, vector.shape[-2])
         d0 = [torch.einsum('bnv,bnvc->bnc', gates[..., l-1, :], harmonics[..., l*l-1:(l+1)**2-1])
@@ -301,7 +343,7 @@ class AtomicResponse(nn.Module):
         if self.spin_polarized:
             splitting = (attrs@self.species_spin_splitting+self.spin_splitting_readout(hidden)[..., 0])*mask
         return (bias, dd_dE, coefficients, d0*mask[..., None], torch.cat(amplitudes, -1)*mask[..., None],
-                band_offset, band_opening, splitting)
+                band_offset, band_opening, splitting, background)
 
     def origin(self, bias, band_offset):
         """Where every atom is neutral on its energy grid: its neutral level, -bias on the axis of the potential,
@@ -323,58 +365,41 @@ class AtomicResponse(nn.Module):
         half = .5*splitting[..., None]
         return .5*torch.cat((band, band), -1), torch.cat((place-half, place+half), -1)
 
-    def charge(self, coefficients, level, opening, floor=DOS_FLOOR, origin=None, splitting=None):
+    def charge(self, coefficients, level, opening, background, origin=None):
         """The charge of the atoms, their states from origin (zero if not given) to level on the energy grid, and
-        the density of states at level. With a spin splitting, those of the two spins together: half the states
-        each, the level half the splitting lower in the spin-up states and half higher in the spin-down states."""
-        if splitting is not None:
-            up = self.charge(coefficients, level-.5*splitting, opening, floor, origin)
-            down = self.charge(coefficients, level+.5*splitting, opening, floor, origin)
-            return .5*(up[0]+down[0]), .5*(up[1]+down[1])
+        the density of states at level."""
         w = self.dos_width
         origin = torch.zeros_like(level) if origin is None else origin
         x, x0 = self.places(level, opening)/w, self.places(origin, opening)/w
-        dq = (coefficients*(gaussian_step(x)-gaussian_step(x0))).sum(-1)*w+floor*(level-origin)
-        return dq, (coefficients*gaussian(x)).sum(-1)+floor
+        dq = (coefficients*(gaussian_step(x)-gaussian_step(x0))).sum(-1)*w+background*(level-origin)
+        return dq, (coefficients*gaussian(x)).sum(-1)+background
 
-    def moments(self, coefficients, level, opening, splitting):
+    def moments(self, coefficients, level, opening, background, splitting):
         """The magnetic moment of the atoms (Bohr magnetons), their spin-up minus their spin-down electrons: half
-        their states between their level in the spin-up states and their level in the spin-down states. It is minus
-        the derivative of the energy of the response in half the splitting, the exchange field of the atom, as the
-        charge is its derivative in the level."""
-        return .5*(self.charge(coefficients, level+.5*splitting, opening)[0]
-                   - self.charge(coefficients, level-.5*splitting, opening)[0])
+        their states between their level in the spin-up states and their level in the spin-down states."""
+        return .5*(self.charge(coefficients, level+.5*splitting, opening, background)[0]
+                   - self.charge(coefficients, level-.5*splitting, opening, background)[0])
 
-    def energy(self, coefficients, level, origin, opening, splitting=None):
-        """The integral of the charge over the level, from origin to level; with a spin splitting, of the charge of
-        each spin over its own level."""
-        if splitting is not None:
-            return .5*(self.energy(coefficients, level-.5*splitting, origin, opening)
-                       + self.energy(coefficients, level+.5*splitting, origin, opening))
+    def energy(self, coefficients, level, origin, opening, background):
+        """The integral of the charge over the level, from origin to level."""
         w = self.dos_width
         x, x0, span = self.places(level, opening)/w, self.places(origin, opening)/w, level-origin
         return (coefficients*(w*(gaussian_ramp(x)-gaussian_ramp(x0))
-                              - span[..., None]*gaussian_step(x0))).sum(-1)*w+.5*DOS_FLOOR*span.square()
+                              - span[..., None]*gaussian_step(x0))).sum(-1)*w+.5*background*span.square()
 
-    def electrons(self, coefficients, level, opening, steps, splitting=None):
+    def electrons(self, coefficients, level, opening, background, steps, splitting=None):
         """The electrons every atom takes up when the Fermi level rises by k energy spacings, k = -steps to steps.
 
         At fixed potential the level of an atom falls by as much as the Fermi level rises, and the charge it loses is
         the states it passes, of both spins where they are split. Returns (..., atoms, 2 steps + 1).
         """
-        if splitting is not None:
-            return .5*(self.electrons(coefficients, level-.5*splitting, opening, steps)
-                       + self.electrons(coefficients, level+.5*splitting, opening, steps))
-        w = self.dos_width
-        x = self.places(level, opening)/w
-        full = gaussian_step(x)
-        shifts = torch.arange(-steps, steps+1, device=level.device, dtype=level.dtype)
-        # a few shifts at a time: all of them at once hold (atoms, energies, shifts)
-        taken = [(coefficients[..., None]*(full[..., None]-gaussian_step(x[..., None]-part))).sum(-2)
-                 for part in shifts.split(16)]
-        return torch.cat(taken, -1)*w+DOS_FLOOR*shifts*w
+        band, place = self.spin_states(coefficients, self.places(level, opening), splitting)
+        moves = torch.arange(-steps, steps+1, device=level.device)
+        # the level falls by k spacings where the Fermi level rises by k
+        passed = passed_states(band, place, moves, self.dos_width, 2*band.shape[-1]//len(self.dos_centers))[0]
+        return background[..., None]*moves*self.dos_width-passed.flip(-1)
 
-    def band_edges(self, coefficients, level, opening, mask, count, splitting=None, tolerance=1.e-10):
+    def band_edges(self, coefficients, level, opening, background, mask, count, splitting=None, tolerance=1.e-10):
         """How far the valence band maximum lies below the Fermi level and the conduction band minimum above it: the
         distances at which the states of every cell hold count (cells,) holes below the Fermi level and count
         electrons above it.
@@ -382,12 +407,12 @@ class AtomicResponse(nn.Module):
         The states of the atoms at their levels (level, the potential of each atom minus the Fermi level on its
         energy grid) are those of the ground state, its potential held fixed, as the eigenvalues of DFT are those of
         its ground-state Hamiltonian, so an edge is the Fermi level the cell would reach by giving away or taking up
-        count electrons with its potentials held. Every state counts, also the sparse ones a gap keeps: they move
-        the edges, so the band gap loss sees them and takes them out. The count rises monotonically with the distance
-        from the Fermi level, so each distance is the root of a monotone function, which Newton steps kept inside a
-        bracket find.
-        One differentiable Newton step at the root (HeldStates) gives the derivative in the coefficients, levels and
-        openings; a level passed detached is held. The step divides by the states of the cell at the root, taken no
+        count electrons with its potentials held. Every state counts, those of the bands and those of the
+        backgrounds: the states a gap keeps move the edges, so the band gap loss sees them and takes them out. The
+        count rises monotonically with the distance from the Fermi level, so each distance is the root of a
+        monotone function, which Newton steps kept inside a bracket find.
+        One differentiable Newton step at the root gives the derivative in the coefficients, levels, openings and
+        backgrounds; a level passed detached is held. The step divides by the states of the cell at the root, taken no
         smaller than count over the width of the states, which an edge on the onset of a band holds at least: an edge
         in a sparse stretch between bands moves by volts as the states there change by little, and its derivative is
         then that of one at the onset of a band. An edge lies within the energy range of the states: a cell whose
@@ -397,43 +422,44 @@ class AtomicResponse(nn.Module):
         """
         w, top = self.dos_width, float(self.dos_centers[-1])
         band, place = self.spin_states(coefficients, self.places(level, opening), splitting)
+        runs = 2*band.shape[-1]//len(self.dos_centers)
+        # the backgrounds of the cell hold their density times the distance on either side
+        uniform = (background*mask).sum(-1, keepdim=True)
         # No finer than the energies resolve in the precision of the model: in single precision a tolerance of 1e-10
         # eV is never met, and every read took all its steps.
         tolerance = max(tolerance, 16.*torch.finfo(level.dtype).eps*top)
         # The levels of the atoms rise as the Fermi level falls: holes are counted by raising them, electrons by
         # lowering them, both by the distance.
-        direction = torch.tensor([1., -1.], dtype=level.dtype, device=level.device).expand(len(count), -1)
+        direction = torch.tensor([1., -1.], dtype=level.dtype, device=level.device)
         target, floor = count[:, None].expand(-1, 2), count/w
-        part = max(1, COUNT_TERMS//max(1, place.numel()))
-        distances, slopes, short = [], [], []
+
+        def held(band, place, uniform, distance):
+            """The holes and the electrons of the cells within distance (cells, 2) of the Fermi level less the
+            count, and their states at that distance."""
+            passed, states = passed_states(band, place, (direction*distance/w)[:, None], w, runs)
+            passed, states = (passed*mask[..., None]).sum(1), (states*mask[..., None]).sum(1)
+            return direction*passed+uniform*distance-target, states+uniform
         with torch.no_grad():
-            fixed, start = band.detach(), place.detach()
-            for sign, goal in zip(direction.split(part, -1), target.split(part, -1)):
-                def held(distance):
-                    passed, states = held_states(fixed, start, mask, sign*distance, w)
-                    return sign*passed-goal, states
-                low, high = torch.zeros_like(goal), torch.full_like(goal, top)
-                reached = held(high)[0] >= 0.
-                short.append(~reached)
-                distance = torch.where(reached, .5*high, high)
-                for _ in range(200):
-                    value, slope = held(distance)
-                    low, high = torch.where(value < 0., distance, low), torch.where(value < 0., high, distance)
-                    step = distance-value/slope
-                    # A step onto an end of the bracket is the root reached: rejected, it would leave the root for
-                    # the middle of the bracket and bisect back to it, 30 steps of the 40 a read took.
-                    inside = (step >= low) & (step <= high)
-                    step = torch.where(reached, torch.where(inside, step, .5*(low+high)), distance)
-                    if float((step-distance).abs().max()) < tolerance:
-                        distance = step
-                        break
-                    distance = step
-                distances.append(distance)
-                slopes.append(torch.maximum(held(distance)[1], floor[:, None]))
-            distance, slope, short = torch.cat(distances, -1), torch.cat(slopes, -1), torch.cat(short, -1)
-        value = direction*HeldStates.apply(band, place, mask, direction*distance, w, part)-target
+            fixed = band.detach(), place.detach(), uniform.detach()
+            low, high = torch.zeros_like(target), torch.full_like(target, top)
+            reached = held(*fixed, high)[0] >= 0.
+            distance = torch.where(reached, .5*high, high)
+            for _ in range(200):
+                value, slope = held(*fixed, distance)
+                low, high = torch.where(value < 0., distance, low), torch.where(value < 0., high, distance)
+                step = distance-value/slope
+                # A step onto an end of the bracket is the root reached: rejected, it would leave the root for the
+                # middle of the bracket and bisect back to it, 30 steps of the 40 a read took.
+                inside = (step >= low) & (step <= high)
+                step = torch.where(reached, torch.where(inside, step, .5*(low+high)), distance)
+                converged = float((step-distance).abs().max()) < tolerance
+                distance = step
+                if converged:
+                    break
+            slope = torch.maximum(held(*fixed, distance)[1], floor[:, None])
+        value = held(band, place, uniform, distance)[0]
         # at the range the step keeps the read where it is: only its derivative asks for the missing states
-        value = value-torch.where(short, value.detach(), 0.)
+        value = value-torch.where(reached, 0., value.detach())
         edges = distance-value/slope
         return edges[:, 0], edges[:, 1]
 
@@ -821,15 +847,16 @@ class PotentialResponse(ScaleShiftMACE):
 
     def __init__(self, density_width=1.5, kspace_cutoff_factor=1., fermi_level_offset=0.,
                  short_range_potential=True, energy_range=ENERGY_RANGE, smearing_width=RESOLUTION,
-                 band_edge_density=None, max_l=1, completion_max_l=None, spin_polarized=False, **kwargs):
+                 band_edge_density=None, max_l=1, completion_max_l=None, spin_polarized=False, vector_layers=None,
+                 **kwargs):
         super().__init__(keep_last_layer_irreps=True, **kwargs)
         # The energy zeros of the elements are trained with the model: the energy of the response moves along
         # directions of the composition, such as the number of protons, while the response learns.
         self.atomic_energies_fn.atomic_energies = nn.Parameter(self.atomic_energies_fn.atomic_energies.clone())
         irreps = o3.Irreps(str(self.products[0].linear.irreps_out))
         if {ir for _, ir in irreps} != {o3.Irrep('0e'), o3.Irrep('1o')}:
-            raise ValueError('PotentialResponse needs scalar and vector features in every layer, e.g. 64x0e + 64x1o')
-        self.feature_slices = [(sl.start, sl.stop, mul, ir.l) for (mul, ir), sl in zip(irreps, irreps.slices())]
+            raise ValueError('PotentialResponse needs scalar and vector features, e.g. hidden_irreps 64x0e + 64x1o')
+        self.read_layers()
         self.layout = 'mul_ir'
         self.density_width = float(density_width)
         # The order of the atomic multipoles (atomic_multipoles_max_l) and of the local amplitudes, by default the same.
@@ -864,7 +891,7 @@ class PotentialResponse(ScaleShiftMACE):
         self.response = AtomicResponse(irreps.count('0e'), irreps.count('1o'), layers, num_elements, len(sources),
                                        energy_range=energy_range, smearing_width=float(smearing_width),
                                        max_l=self.max_l, completion_max_l=self.completion_max_l,
-                                       spin_polarized=spin_polarized)
+                                       spin_polarized=spin_polarized, vector_layers=vector_layers)
 
     def __getstate__(self):
         # The replay head and its frames serve training only; a saved model is MACE-VOLT alone.
@@ -873,10 +900,20 @@ class PotentialResponse(ScaleShiftMACE):
         state['_modules'] = type(state['_modules'])((k, v) for k, v in state['_modules'].items() if k != 'replay_head')
         return state
 
-    def node_features(self, node_feats):
+    def read_layers(self):
+        """Where the scalars and the vectors of every layer lie in its features. The last layer of a foundation
+        model of plain MACE holds scalars alone: the response reads its vectors from the layers before it
+        (vector_layers of them)."""
+        self.feature_slices = []
+        for product in self.products:
+            irreps = o3.Irreps(str(product.linear.irreps_out))
+            self.feature_slices.append([(sl.start, sl.stop, mul, ir.l) for (mul, ir), sl in
+                                        zip(irreps, irreps.slices()) if ir in (o3.Irrep('0e'), o3.Irrep('1o'))])
+
+    def node_features(self, node_feats, slices):
         """Scalars and Cartesian vectors of one layer, from either feature layout."""
-        scalars, vectors = [], []
-        for start, stop, mul, l in self.feature_slices:
+        scalars, vectors = [], [node_feats.new_zeros(len(node_feats), 0, 3)]
+        for start, stop, mul, l in slices:
             block = node_feats[:, start:stop]
             if l == 0:
                 scalars.append(block)
@@ -910,7 +947,11 @@ class PotentialResponse(ScaleShiftMACE):
                     for i, readout in enumerate(self.readouts)]
         node_energy = self.scale_shift(torch.stack(energies).sum(0), node_heads)
         node_energy = node_energy+self.atomic_energies_fn(data['node_attrs'])[num_atoms_arange, node_heads]
-        scalars, vectors = zip(*[self.node_features(feats) for feats in node_feats_list])
+        if getattr(self, 'pair_repulsion', False):
+            # the screened nuclear repulsion of a model that has one (pair_repulsion, or that of its foundation)
+            node_energy = node_energy+self.pair_repulsion_fn(ctx.lengths, node_attrs, data['edge_index'], numbers)
+        scalars, vectors = zip(*[self.node_features(feats, slices)
+                                 for feats, slices in zip(node_feats_list, self.feature_slices)])
         return node_energy, torch.cat(scalars, -1), torch.cat(vectors, -2)
 
     def minimum(self, response, space, charge):
@@ -923,7 +964,7 @@ class PotentialResponse(ScaleShiftMACE):
         derivatives. The moments of order l >= 1, linear in their fields, are eliminated first (screen_moments).
         Returns the state, the local energy and the levels b_i + v_i - (Kp)_i - mu of the atoms.
         """
-        bias, dd_dE, coefficients, d0, amplitudes, band_offset, opening, splitting = response
+        bias, dd_dE, coefficients, d0, amplitudes, band_offset, opening, _, background = response
         mask, size, count = space.present, space.size, space.num_moments
         kernel, drive = space.multipole_terms()
         # The potential of the local amplitudes on the multipoles; with the drive, the field of each moment.
@@ -938,25 +979,25 @@ class PotentialResponse(ScaleShiftMACE):
 
         def dual(p, mu, kp):
             delta = (base-kp-mu[:, None])*mask
-            held = self.response.energy(coefficients, delta+origin, origin, opening, splitting)
+            held = self.response.energy(coefficients, delta+origin, origin, opening, background)
             return -.5*(p*kp).sum(-1)-mu*charge-(held*mask).sum(-1)
 
         def linearized(delta):
-            dq, n = self.response.charge(coefficients, delta+origin, opening, origin=origin, splitting=splitting)
-            return solve_charges(effective, drive_q, (dq-n*delta)*mask, n*mask, bias, charge, mask)
+            """The charges and the Fermi level of the responses linearized at the levels delta, and the charges of
+            the responses themselves there."""
+            dq, n = self.response.charge(coefficients, delta+origin, opening, background, origin=origin)
+            return *solve_charges(effective, drive_q, (dq-n*delta)*mask, n*mask, bias, charge, mask), dq*mask
         with torch.no_grad():
             # From the responses linearized at the Fermi level.
-            p, mu = linearized(torch.zeros_like(mask))
+            p, mu, _ = linearized(torch.zeros_like(mask))
             kp = (effective@p[..., None]).squeeze(-1)
+            value = dual(p, mu, kp)
             for steps in range(1, self.newton_steps+1):
-                delta = (base-kp-mu[:, None])*mask
-                dq = self.response.charge(coefficients, delta+origin, opening, origin=origin,
-                                          splitting=splitting)[0]*mask
-                target, target_mu = linearized(delta)
+                target, target_mu, dq = linearized((base-kp-mu[:, None])*mask)
                 dp, dmu = target-p, target_mu-mu
                 kdp = (effective@dp[..., None]).squeeze(-1)
                 slope = ((dq-p)*kdp).sum(-1)+(dq.sum(-1)-charge)*dmu
-                value, t = dual(p, mu, kp), torch.ones_like(mu)
+                t = torch.ones_like(mu)
                 for _ in range(40):
                     trial = dual(p+t[:, None]*dp, mu+t*dmu, kp+t[:, None]*kdp)
                     accept = (trial >= value+1.e-4*t*slope) | (slope <= 1.e-12*(1.+value.abs()))
@@ -964,6 +1005,8 @@ class PotentialResponse(ScaleShiftMACE):
                         break
                     t = torch.where(accept, t, .5*t)
                 p, mu, kp = p+t[:, None]*dp, mu+t*dmu, kp+t[:, None]*kdp
+                # the dual at the new point is the last trial, unless the search ended on a step it had not tried
+                value = trial if bool(accept.all()) else dual(p, mu, kp)
                 change = float((t[:, None]*(kdp+dmu[:, None])*mask).abs().max())
                 if change < self.newton_tolerance:
                     break
@@ -975,12 +1018,12 @@ class PotentialResponse(ScaleShiftMACE):
         # Converged, the two agree to the tolerance. Unconverged, the linearized responses are one more full Newton
         # step from where the line search stopped, which put the Fermi level of single batches of an IrO2-water
         # training volts off.
-        linear, linear_mu = linearized(delta.detach())
+        linear, linear_mu, _ = linearized(delta.detach())
         charges, mu = p+(linear-linear.detach()), mu+(linear_mu-linear_mu.detach())
         level = (bias+drive_q-(effective@charges[..., None]).squeeze(-1)-mu[:, None])*mask
         moments = charges if screening is None else torch.cat((charges, screened_moments(charges, d0, screening)), -1)
         field = applied+drive-(kernel@moments[..., None]).squeeze(-1)
-        held = self.response.energy(coefficients, level+origin, origin, opening, splitting)
+        held = self.response.energy(coefficients, level+origin, origin, opening, background)
         energy = ((charges*level-held-bias*charges).sum(-1)
                   + .5*((moments[:, size:]-d0)*field[:, size:]).sum(-1)-(moments*applied).sum(-1))
         state = torch.cat((moments.reshape(len(mask), count, size).transpose(1, 2), amplitudes), -1)
@@ -1033,12 +1076,13 @@ class PotentialResponse(ScaleShiftMACE):
         # where it is neutral, not where its bands are (AtomicResponse). Its band offset and its band opening do,
         # and the labels of the bands train them with the states. The same read serves every cell.
         aligned, opening = (level-response[0]).detach()+response[5], response[6]
-        splitting = response[7]
+        splitting, background = response[7], response[8]
         if splitting is not None:
             # The magnetic moments are read like the bands, at the held levels of the atoms: the magnetization
-            # density label trains the spin splitting and the states, and no charge moves with it. Its Fourier modes
-            # are those of the moments as points on the atoms, raw like the density.
-            moments = self.response.moments(response[2], aligned, opening, splitting)*space.present
+            # density label trains the spin splitting and the states, and no charge and no energy moves with it
+            # (AtomicResponse). Its Fourier modes are those of the moments as points on the atoms, raw like the
+            # density.
+            moments = self.response.moments(response[2], aligned, opening, background, splitting)*space.present
             output.update(magnetic_moments=space.unpack(moments), magnetic_moment=moments.sum(-1),
                           fourier_magnetization_density=point_modes(moments, space)*space.ngrid)
         for key in ('fourier_density', 'fourier_potential', 'fourier_magnetization_density'):
@@ -1066,8 +1110,8 @@ class PotentialResponse(ScaleShiftMACE):
             # edges lie below and above it.
             count = ((self.band_edge_density or BAND_EDGE_DENSITY)*space.volume).clamp_max(BAND_EDGE_ELECTRONS)
             if band_edges or not training:
-                below, above = self.response.band_edges(response[2], aligned, opening, space.present, count,
-                                                        splitting)
+                below, above = self.response.band_edges(response[2], aligned, opening, background, space.present,
+                                                        count, splitting)
                 output.update(valence_band_maximum=fermi_level-below, conduction_band_minimum=fermi_level+above,
                               band_gap=below+above)
             if labelled or spectrum:
@@ -1089,7 +1133,7 @@ class PotentialResponse(ScaleShiftMACE):
             if labelled:
                 # the two band edges, for the band gap loss
                 output['band_edge_distances_at_label'] = torch.stack(self.response.band_edges(
-                    response[2], placed, opening, space.present, count, splitting), -1)
+                    response[2], placed, opening, background, space.present, count, splitting), -1)
             if spectrum:
                 # The density of states label is the total density of states of the cell, the eigenvalues of DFT
                 # counted from its Fermi level. At every energy E of the states of the model, the model and the
@@ -1102,21 +1146,17 @@ class PotentialResponse(ScaleShiftMACE):
                 w = self.response.dos_width
                 steps = len(self.response.dos_centers)//2
                 grid = torch.arange(-steps, steps+1, device=level.device, dtype=level.dtype)*w
-                band, place = self.response.spin_states(response[2], self.response.places(placed, opening), splitting)
                 atoms = space.present.sum(-1, keepdim=True)
-                # the levels of the atoms fall as the Fermi level rises: the electrons taken up are the states
-                # passed, with their sign
-                passed = HeldStates.apply(band, place, space.present, -grid.expand(len(count), -1).contiguous(), w,
-                                          max(1, COUNT_TERMS//max(1, place.numel())))
+                taken = self.response.electrons(response[2], placed, opening, background, steps, splitting)
                 electrons, held = label_electrons(data, grid, w)
-                output.update(dos_electrons=-passed/atoms, dos_electrons_dft=electrons.to(level)/atoms,
-                              dos_electrons_mask=held & known[:, None])
+                output.update(dos_electrons=(taken*space.present[..., None]).sum(1)/atoms,
+                              dos_electrons_dft=electrons.to(level)/atoms, dos_electrons_mask=held & known[:, None])
         if dos:
             # The density of states of every atom, as the electrons it takes up when the Fermi level moves by the
             # energies at the potential of the ground state, over the energy range of its states, and of the cell.
             steps = len(self.response.dos_centers)//2
             energies = torch.arange(-steps, steps+1, device=level.device, dtype=level.dtype)*self.response.dos_width
-            curves = self.response.electrons(response[2], aligned, opening, steps, splitting)
+            curves = self.response.electrons(response[2], aligned, opening, background, steps, splitting)
             output.update(atomic_electrons=space.unpack(curves), dos_energies=energies,
                           cell_electrons=(curves*space.present[..., None]).sum(1))
         if training and getattr(self, 'replay', None) is not None:
