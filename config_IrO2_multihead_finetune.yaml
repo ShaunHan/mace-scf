@@ -111,7 +111,7 @@ train_schedule:
     end: 149
     lr: 0.001
     loss:
-      energy_per_atom: 100.0
+      energy_per_atom: 1000.0
       forces: 500.0
       dipole: 100.0
       fourier_density:
@@ -130,8 +130,12 @@ train_schedule:
     start: 150
     end: 249
     lr: 0.001
+    embedding_lr: 0.0001
+    interactions_decay_lr: 0.0001
+    interactions_no_decay_lr: 0.0001
+    products_lr: 0.0001
     loss:
-      energy_per_atom: 500.0
+      energy_per_atom: 1000.0
       forces: 500.0
       dipole: 500.0
       fourier_density:
@@ -150,6 +154,10 @@ train_schedule:
     start: 250
     end: 300
     lr: 0.0005
+    embedding_lr: 0.00005
+    interactions_decay_lr: 0.00005
+    interactions_no_decay_lr: 0.00005
+    products_lr: 0.00005
     loss:
       energy_per_atom: 1000.0
       forces: 500.0

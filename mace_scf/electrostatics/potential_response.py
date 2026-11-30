@@ -18,14 +18,15 @@ from torch.nn import functional as F
 RESPONSE_SCALE = .02
 # The least background density of states (e/V) of an atom, so that every charge has one finite level.
 DOS_FLOOR = 1.e-5
-# The background density of states (e/V) of every atom at the start (AtomicResponse): a thousandth of DOS_START, so
-# the bands hold the charges of the start and the band edges of an insulator are those of its bands, and ten times
-# DOS_FLOOR, so the background answers its readout from the first step.
-BACKGROUND_START = 1.e-4
+# The background density of states (e/V) of every atom at the start (AtomicResponse): a hundredth of DOS_START, so
+# the bands hold the charges of the start, and large enough that an atom whose gap opens before it has taken its
+# charge still takes it. Started at 1e-4 e/V, the background left two water films of a trap test 3.9 and 3.3 V off
+# after 12 epochs, started at 1e-3 e/V it moved them to 3.6 and 2.5 V and freed the training film of the same kind
+# (AtomicResponse). The band edges do not count it, so its size does not move the band gaps.
+BACKGROUND_START = 1.e-3
 # The background density of states (e/V) per unit of its readout. A step of the optimizer moves a readout by about
-# the learning rate times the features, 1e-2 to 1e-1. At RESPONSE_SCALE that is 1e-3 e/V on every atom at every
-# step, which holds the band edge count inside the gap of an insulator (SiOx band gaps of a new response 282 meV off
-# after four epochs, 194 without a background); at this scale it is 1e-5 to 1e-4 e/V.
+# the learning rate times the features, 1e-2 to 1e-1: at this scale 1e-5 to 1e-4 e/V on every atom, a tenth of the
+# start at most, where at RESPONSE_SCALE it would be 1e-3 e/V.
 BACKGROUND_SCALE = 1.e-3
 # The density of states of every atom at the start (e/V), the same at every energy and for every element. It is of
 # the order of 1/U, U = 5.4 V/e the Coulomb energy of a charge of the density width 1.5 A, where the states and the
@@ -214,21 +215,34 @@ class AtomicResponse(nn.Module):
 
     The background. Besides its bands an atom has a density of states that is the same at every energy, its
     background, read from its surroundings: the states an atom keeps in its gap, as at a defect, at a radical or at
-    the surface of a film. They are states like those of the bands: they hold charge, they set the Fermi level of a
-    cell that has no band at it, and they count in the band edges and in the density of states, where the band gap
-    label of an insulator takes them out. The background is sqrt(DOS_FLOOR^2 + r^2) of a readout r: never below
-    DOS_FLOOR, and its derivative in r does not fade as it falls, as that of a softplus or an exponential does.
-    The readout has its own scale, BACKGROUND_SCALE: a derivative that does not fade also lets every step of the
-    optimizer move the background of every atom, and at the scale of the bands those moves alone fill the gaps.
+    the surface of a film. They hold charge like the states of the bands, they set the Fermi level of a cell that
+    has no band at it, and they count in the density of states. They are not a band: the band edges are read from
+    the bands alone (band_edges), as the band edge count is the count at which the states of DFT, which have no
+    background, return its band gaps. Whether a cell is a metal is not a property of one atom, and a background read
+    from the surroundings of an atom is the same in a metal and in an insulator of the same local structure.
+    Counted in the band edges, the backgrounds of a SiOx model held a median 42 % of the band edge count within half
+    the gap of its gapped cells, up to 83 %: twice as large, they read the gaps of its 253 gapped validation cells
+    to 486 meV instead of 251 (15 of them more than 1 eV small), three times as large to 1461 meV, and one silica
+    cell of a production model read its gap 1.6 eV small. The density of states label still sees the background, at
+    every energy of every atom, and takes it out where DFT has no states. The background is sqrt(DOS_FLOOR^2 + r^2)
+    of a readout r: never below DOS_FLOOR, and its derivative in r does not fade as it falls, as that of a softplus
+    or an exponential does. The readout has its own scale, BACKGROUND_SCALE: a derivative that does not fade also
+    lets every step of the optimizer move the background of every atom, by a tenth of its start at most at this
+    scale.
 
     Why an atom needs it. Charge reaches an atom only through the states between its neutral level and its level.
     With both inside a gap it has none, wherever in the gap they lie, so no label moves them: the atom stays
     neutral. The band opening empties a gap of every state of the bands, and in a training from scratch the gap of
     water opens before the features tell the atoms of a water film that DFT charges (by half an electron on the
     IrO2 slabs with adsorbed O2) from those of bulk water. The work function of those slabs then stayed 2 V off
-    through all 300 epochs of a scratch training. With water gapped from the first step on a trained backbone, two
-    such slabs were still 4.3 and 3.7 V off after 12 epochs without the background and 0.1 and 0.4 V with it:
-    through its background an atom is still asked for its charge, and where it takes one its background grows.
+    through all 300 epochs of a scratch training. Through its background an atom is still asked for its charge,
+    and where it takes one its background grows. With water gapped from the first step on a trained backbone, two
+    such slabs stayed 4.3 and 3.7 V off for 12 epochs with a floor of 1e-5 e/V alone; with this background they
+    moved to 3.6 and 2.5 V while the training slab of the same kind was freed, and from the usual start they were
+    freed within 9 epochs. The same constant on every atom does not do it: at 1e-4 e/V the two slabs reached 0.5
+    and 0.3 V after 9 epochs and fell back to 1.7 and 1.3 V by the 12th, and at 1e-3 e/V they stayed 4.3 and 3.5 V
+    off while the water of every other film leaked charge in its field (their work functions 336 meV off against
+    189): a background read from the surroundings is small where nothing asks for charge.
 
     The start of the density of states: DOS_START at every energy of every atom, no gap and no band edge built in,
     from where the labels reach a metal and an insulator alike. An atom takes or gives charge only through the states
@@ -406,7 +420,7 @@ class AtomicResponse(nn.Module):
         passed = passed_states(band, place, moves, self.dos_width, 2*band.shape[-1]//len(self.dos_centers))[0]
         return background[..., None]*moves*self.dos_width-passed.flip(-1)
 
-    def band_edges(self, coefficients, level, opening, background, mask, count, splitting=None, tolerance=1.e-10):
+    def band_edges(self, coefficients, level, opening, mask, count, splitting=None, tolerance=1.e-10):
         """How far the valence band maximum lies below the Fermi level and the conduction band minimum above it: the
         distances at which the states of every cell hold count (cells,) holes below the Fermi level and count
         electrons above it.
@@ -414,12 +428,12 @@ class AtomicResponse(nn.Module):
         The states of the atoms at their levels (level, the potential of each atom minus the Fermi level on its
         energy grid) are those of the ground state, its potential held fixed, as the eigenvalues of DFT are those of
         its ground-state Hamiltonian, so an edge is the Fermi level the cell would reach by giving away or taking up
-        count electrons with its potentials held. Every state counts, those of the bands and those of the
-        backgrounds: the states a gap keeps move the edges, so the band edge loss sees them and takes them out. The
-        count rises monotonically with the distance from the Fermi level, so each distance is the root of a
-        monotone function, which Newton steps kept inside a bracket find.
-        One differentiable Newton step at the root gives the derivative in the coefficients, levels, openings and
-        backgrounds; a level passed detached is held. The step divides by the states of the cell at the root, taken no
+        count electrons with its potentials held. The states are those of the bands, as the count is that at which
+        the states of DFT return its band gaps: the background is not a band (AtomicResponse). The count rises
+        monotonically with the distance from the Fermi level, so each distance is the root of a monotone function,
+        which Newton steps kept inside a bracket find.
+        One differentiable Newton step at the root gives the derivative in the coefficients, levels and openings; a
+        level passed detached is held. The step divides by the states of the cell at the root, taken no
         smaller than count over the width of the states, which an edge on the onset of a band holds at least: an edge
         in a sparse stretch between bands moves by volts as the states there change by little, and its derivative is
         then that of one at the onset of a band. An edge lies within the energy range of the states: a cell whose
@@ -430,8 +444,6 @@ class AtomicResponse(nn.Module):
         w, top = self.dos_width, float(self.dos_centers[-1])
         band, place = self.spin_states(coefficients, self.places(level, opening), splitting)
         runs = 2*band.shape[-1]//len(self.dos_centers)
-        # the backgrounds of the cell hold their density times the distance on either side
-        uniform = (background*mask).sum(-1, keepdim=True)
         # No finer than the energies resolve in the precision of the model: in single precision a tolerance of 1e-10
         # eV is never met, and every read took all its steps.
         tolerance = max(tolerance, 16.*torch.finfo(level.dtype).eps*top)
@@ -440,14 +452,14 @@ class AtomicResponse(nn.Module):
         direction = torch.tensor([1., -1.], dtype=level.dtype, device=level.device)
         target, floor = count[:, None].expand(-1, 2), count/w
 
-        def held(band, place, uniform, distance):
+        def held(band, place, distance):
             """The holes and the electrons of the cells within distance (cells, 2) of the Fermi level less the
             count, and their states at that distance."""
             passed, states = passed_states(band, place, (direction*distance/w)[:, None], w, runs)
             passed, states = (passed*mask[..., None]).sum(1), (states*mask[..., None]).sum(1)
-            return direction*passed+uniform*distance-target, states+uniform
+            return direction*passed-target, states
         with torch.no_grad():
-            fixed = band.detach(), place.detach(), uniform.detach()
+            fixed = band.detach(), place.detach()
             low, high = torch.zeros_like(target), torch.full_like(target, top)
             reached = held(*fixed, high)[0] >= 0.
             distance = torch.where(reached, .5*high, high)
@@ -464,7 +476,7 @@ class AtomicResponse(nn.Module):
                 if converged:
                     break
             slope = torch.maximum(held(*fixed, distance)[1], floor[:, None])
-        value = held(band, place, uniform, distance)[0]
+        value = held(band, place, distance)[0]
         # at the range the step keeps the read where it is: only its derivative asks for the missing states
         value = value-torch.where(reached, 0., value.detach())
         edges = distance-value/slope
@@ -1117,7 +1129,7 @@ class PotentialResponse(ScaleShiftMACE):
             # edges lie below and above it.
             count = ((self.band_edge_density or BAND_EDGE_DENSITY)*space.volume).clamp_max(BAND_EDGE_ELECTRONS)
             if band_edges or not training:
-                below, above = self.response.band_edges(response[2], aligned, opening, background, space.present,
+                below, above = self.response.band_edges(response[2], aligned, opening, space.present,
                                                         count, splitting)
                 output.update(valence_band_maximum=fermi_level-below, conduction_band_minimum=fermi_level+above,
                               band_gap=below+above)
@@ -1139,7 +1151,7 @@ class PotentialResponse(ScaleShiftMACE):
             if labelled:
                 # the two band edges, for the band edge loss: the valence band maximum and the conduction band
                 # minimum of the model on the energy scale of the labels, read from the Fermi level of the label
-                lower, upper = self.response.band_edges(response[2], placed, opening, background, space.present,
+                lower, upper = self.response.band_edges(response[2], placed, opening, space.present,
                                                         count, splitting)
                 level = (fermi_level-apart).detach()
                 output['band_edges_at_label'] = torch.stack((level-lower, level+upper), -1)
