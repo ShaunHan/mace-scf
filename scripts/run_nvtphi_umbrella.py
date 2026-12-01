@@ -26,7 +26,7 @@ OXYGEN_PAIRS = {}                               # Optional {index: (O_id, O_id)}
                                                 # oxygen_pair, else chosen from the frame.
 MAX_WORKERS, REPLICAS = len(RUN_INDEXES), 1     # Workers share one visible GPU.
 DEVICE, ENABLE_CUEQ = 'cuda:0', True
-TARGET_U_SHE = 1.60                             # V vs SHE: the windows hold V* = 4.44 V + U* - SHE_OFFSET.
+TARGET_U_SHE = 1.60                             # V vs SHE: <WF> = 4.44 eV + e U*.
 # The dipole correction plane and the counter charge sheet, as fractions along the slab's non-periodic axis
 # (None takes them from each frame, else places them as in the reference data: the dipole plane in the middle of the
 # largest vacuum gap, the sheet 6 A above the outermost electrode atom, Ir and the O bound to it), and the Gaussian
@@ -37,8 +37,8 @@ FIXED_DEPTH, WALL_GAP, WALL_K = 6.5, 3.0, 10.0  # A, A, eV/A^2.
 O2_BOND, PAIR_CUTOFF = 1.60, 3.50               # A: an existing O2; adsorbate O to free O.
 R_MIN, R_MAX, WINDOW_SPACING = 1.20, 3.50, 0.10  # A: one grid of umbrella centers.
 UMBRELLA_K = 20.0                               # eV/A^2: thermal width 0.036 A at 300 K.
-RELAX_STEPS = 1000                              # 0.5 ps at Q = 0.
-SHE_OFFSET = None                               # V: <Delta phi_vac-cc> of a fixed zero charge run (required).
+RELAX_STEPS, ALIGN_STEPS = 1000, 3000           # 0.5 ps at Q = 0, then 1.5 ps averaging <Delta> for the windows.
+SHE_OFFSET = None                               # <Delta> in V that an earlier run printed skips the align stage.
 EQUIL_STEPS, SAMPLE_STEPS = 500, 1000           # 0.25 ps + 0.5 ps per window.
 TEMPERATURE_K, TIMESTEP_FS, FRICTION_PER_FS = 300.0, 0.5, 0.01
 LOGINTERVAL, SEED = 20, 7777                    # 10 fs records; stage lengths are multiples of it.
@@ -46,7 +46,7 @@ MAX_CHARGE_E, MAX_TEMPERATURE_K, MAX_FORCE_EV_A = 1.0, 1000.0, 100.0
 # -------------------------------------------------------------------------- #
 PHYSICAL = ('TARGET_U_SHE DIPOLE_CORRECTION_FRACTION COUNTER_CHARGE_FRACTION COUNTER_CHARGE_WIDTH CAPACITANCE '
             'TAUPHI_FS FIXED_DEPTH WALL_GAP WALL_K O2_BOND PAIR_CUTOFF R_MIN R_MAX WINDOW_SPACING UMBRELLA_K '
-            'RELAX_STEPS SHE_OFFSET EQUIL_STEPS SAMPLE_STEPS TEMPERATURE_K TIMESTEP_FS '
+            'RELAX_STEPS ALIGN_STEPS SHE_OFFSET EQUIL_STEPS SAMPLE_STEPS TEMPERATURE_K TIMESTEP_FS '
             'FRICTION_PER_FS LOGINTERVAL SEED').split()
 
 
@@ -187,8 +187,8 @@ class DistanceUmbrella(FixConstraint):
 
 
 def make_stages(distance):
-    """Relax at the starting distance, move to the nearer end of the grid, then sample every window to the far end:
-    formation (O-O coupling) from a separated pair, cleavage from a bonded one."""
+    """Relax and align at the starting distance, move to the nearer end of the grid, then sample every window to the
+    far end: formation (O-O coupling) from a separated pair, cleavage from a bonded one."""
     grid = np.round(np.arange(R_MIN, R_MAX+1e-9, WINDOW_SPACING), 6)
     if not R_MIN <= distance <= R_MAX:
         raise ValueError(f'Starting O-O distance {distance:.2f} A lies outside R_MIN..R_MAX')
@@ -196,6 +196,8 @@ def make_stages(distance):
     direction, approach, centers = (('cleavage', grid[start-1::-1] if start else grid[:0], grid)
                                     if distance < .5*(R_MIN+R_MAX) else ('formation', grid[start+1:], grid[::-1]))
     stages = [dict(stage='relax', window=-1, center_A=float(distance), steps=RELAX_STEPS)]
+    if SHE_OFFSET is None:
+        stages.append(dict(stage='align', window=-1, center_A=float(distance), steps=ALIGN_STEPS))
     stages += [dict(stage='approach', window=-1, center_A=float(center), steps=EQUIL_STEPS) for center in approach]
     for window, center in enumerate(centers):
         stages += [dict(stage=f'{direction} {phase}', window=window, center_A=float(center), steps=steps)
@@ -288,8 +290,9 @@ def simulate(source, index, replica, model_file, model_sha, directory):
     with ExitStack() as stack:
         dyn = stack.enter_context(NVTPhiLangevin(
             atoms, timestep=TIMESTEP_FS*units.fs, temperature_K=TEMPERATURE_K, friction=FRICTION_PER_FS/units.fs,
-            target_potential=TARGET_U_SHE, she_offset=SHE_OFFSET, C0=CAPACITANCE, tauphi=TAUPHI_FS*units.fs,
-            fixcm=False, rng=rng, logfile=str(directory/'md.log'), loginterval=LOGINTERVAL))
+            target_potential=TARGET_U_SHE, she_offset=SHE_OFFSET, alignment_time=ALIGN_STEPS*TIMESTEP_FS*units.fs,
+            C0=CAPACITANCE, tauphi=TAUPHI_FS*units.fs, fixcm=False, rng=rng, logfile=str(directory/'md.log'),
+            loginterval=LOGINTERVAL))
         if state is not None:
             dyn.nsteps = state['step']
             dyn.restore_potentiostat_state(state['potentiostat'])
@@ -342,7 +345,7 @@ def simulate(source, index, replica, model_file, model_sha, directory):
             dyn.run(stage['steps']-done)
             stage_id, done = stage_id+1, 0
     print(f'Complete at step {dyn.nsteps}: the windows sampled <U> = {dyn.sampled_potential:+.4f} V vs SHE with '
-          f'<Delta> = {dyn.sampled_offset:.5f} V', flush=True)
+          f'<Delta> = {dyn.sampled_offset:.5f} V, the SHE_OFFSET of later runs', flush=True)
 
 
 def run_one(source, index, replica, model_file, model_sha, directory):
@@ -366,9 +369,6 @@ def run_one(source, index, replica, model_file, model_sha, directory):
 
 
 def main():
-    if SHE_OFFSET is None:
-        raise ValueError('Set SHE_OFFSET to <Delta phi_vac-cc> (V) at Q = 0: run_nvtphi_md.py with SHE_OFFSET = None '
-                         'measures it')
     frames = read(ATOMS_FILE, index=':')
     indexes = list(RUN_INDEXES)
     if not indexes or len(set(indexes)) != len(indexes) or not set(indexes) <= set(range(len(frames))):
