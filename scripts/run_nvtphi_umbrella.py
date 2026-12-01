@@ -27,7 +27,9 @@ MAX_WORKERS, REPLICAS = len(RUN_INDEXES), 1     # Workers share one visible GPU.
 DEVICE, ENABLE_CUEQ = 'cuda:0', True
 TARGET_U_SHE = 1.60                             # V vs SHE: <WF> = 4.44 eV + e U*.
 # The dipole correction plane and the counter charge sheet, as fractions along the slab's non-periodic axis
-# (None takes them from each frame), and the Gaussian sigma of the sheet in A.
+# (None takes them from each frame, else places them as in the reference data: the dipole plane in the middle of the
+# largest vacuum gap, the sheet 6 A above the outermost electrode atom, Ir and the O bound to it), and the Gaussian
+# sigma of the sheet in A.
 DIPOLE_CORRECTION_FRACTION, COUNTER_CHARGE_FRACTION, COUNTER_CHARGE_WIDTH = None, None, 1.0
 CAPACITANCE, TAUPHI_FS = 0.05, 100.0            # C0 (e/V, whole cell) and tau set only the charge relaxation.
 FIXED_DEPTH, WALL_GAP, WALL_K = 6.5, 3.0, 10.0  # A, A, eV/A^2.
@@ -67,12 +69,23 @@ def write_json(path, value):
 
 def plane(source, name, value):
     """A plane of the slab as a fraction along its non-periodic axis: the setting, else the frame's name or the
-    collector's key of that axis."""
-    letter = 'xyz'[int(np.flatnonzero(~source.pbc)[0])]
-    for candidate in (value, source.info.get(name), source.info.get(name.replace('_fraction', f'_{letter}frac'))):
+    collector's key of that axis, else the placement of the reference data."""
+    axis = int(np.flatnonzero(~source.pbc)[0])
+    for candidate in (value, source.info.get(name), source.info.get(name.replace('_fraction', f"_{'xyz'[axis]}frac"))):
         if candidate is not None:
             return float(candidate)
-    raise ValueError(f"Set {name.upper()} or give {name} in the frame's info")
+    f = source.get_scaled_positions()[:, axis]
+    s = np.sort(f)
+    gaps = np.diff(np.append(s, s[0]+1.))
+    cut = (s[np.argmax(gaps)]+.5*gaps.max()) % 1.         # the middle of the largest vacuum gap
+    if name == 'dipole_correction_fraction':
+        return float(cut)
+    f = (f-cut) % 1.                                       # continuous across the vacuum
+    metal = ~np.isin(source.numbers, [1, 8])
+    electrode = metal | ((source.numbers == 8) & (source.get_all_distances(mic=True)[:, metal] < 2.3).any(axis=1))
+    side = 1. if f[~electrode].mean() > f[electrode].mean() else -1.   # the water side
+    edge = f[electrode].max() if side > 0 else f[electrode].min()
+    return float((cut+edge+side*6./open_axis(source)[2]) % 1.)   # 6 A above the outermost electrode atom
 
 
 def open_axis(atoms):

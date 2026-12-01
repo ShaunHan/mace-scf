@@ -12,7 +12,8 @@ MODEL_FILE = "fit_0_best_wf_final.model"
 TARGET_U_SHE = 1.60           # V vs SHE: imposes <WF> = 4.44 eV + 1.60 eV.
 SHE_OFFSET = None             # <Delta> in V that an earlier run printed; None aligns it first.
 # The dipole correction plane and the counter charge sheet, as fractions along the slab's non-periodic axis;
-# None takes them from the frame.
+# None takes them from the frame, else places them as in the reference data: the dipole plane in the middle of the
+# largest vacuum gap, the sheet 6 A above the outermost electrode atom (metal and the O bound to it).
 DIPOLE_CORRECTION_FRACTION = None
 COUNTER_CHARGE_FRACTION = None
 COUNTER_CHARGE_WIDTH = 1.0    # Gaussian sigma of the sheet in Angstrom.
@@ -37,12 +38,25 @@ LOGINTERVAL = 10
 
 def plane(source, name, value):
     """A plane of the slab as a fraction along its non-periodic axis: the setting, else the frame's name or the
-    collector's key of that axis."""
-    letter = "xyz"[int(np.flatnonzero(~source.pbc)[0])]
-    for candidate in (value, source.info.get(name), source.info.get(name.replace("_fraction", f"_{letter}frac"))):
+    collector's key of that axis, else the placement of the reference data."""
+    axis = int(np.flatnonzero(~source.pbc)[0])
+    for candidate in (value, source.info.get(name), source.info.get(name.replace("_fraction", f"_{'xyz'[axis]}frac"))):
         if candidate is not None:
             return float(candidate)
-    raise ValueError(f"Set {name.upper()} or give {name} in the frame's info")
+    f = source.get_scaled_positions()[:, axis]
+    s = np.sort(f)
+    gaps = np.diff(np.append(s, s[0]+1.))
+    cut = (s[np.argmax(gaps)]+.5*gaps.max()) % 1.         # the middle of the largest vacuum gap
+    if name == "dipole_correction_fraction":
+        return float(cut)
+    f = (f-cut) % 1.                                       # continuous across the vacuum
+    metal = ~np.isin(source.numbers, [1, 8])
+    electrode = metal | ((source.numbers == 8) & (source.get_all_distances(mic=True)[:, metal] < 2.3).any(axis=1))
+    side = 1. if f[~electrode].mean() > f[electrode].mean() else -1.   # the water side
+    normal = np.cross(*np.delete(source.cell.array, axis, axis=0))
+    height = abs(source.cell[axis]@normal)/np.linalg.norm(normal)
+    edge = f[electrode].max() if side > 0 else f[electrode].min()
+    return float((cut+edge+side*6./height) % 1.)          # 6 A above the outermost electrode atom
 
 
 def prepare_frame(source):
