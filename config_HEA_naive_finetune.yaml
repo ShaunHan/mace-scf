@@ -76,7 +76,7 @@ train_schedule:
         weight: 100.0
         smearing_widths: [0.0, 1.5]
       fourier_magnetization_density:
-        weight: 10.0
+        weight: 100.0
         smearing_widths: [1.0]
       fermi_level: 100.0
       dos: 100.0
@@ -96,14 +96,14 @@ train_schedule:
         weight: 100.0
         smearing_widths: [0.0, 1.5]
       fourier_magnetization_density:
-        weight: 10.0
+        weight: 100.0
         smearing_widths: [1.0]
       fermi_level: 100.0
       dos: 100.0
   2:
     name: stage2
     start: 50
-    end: 149
+    end: 199
     lr: 0.001
     loss:
       energy_per_atom: 10000.0
@@ -116,14 +116,34 @@ train_schedule:
         weight: 100.0
         smearing_widths: [0.0, 1.5]
       fourier_magnetization_density:
-        weight: 10.0
+        weight: 100.0
         smearing_widths: [1.0]
       fermi_level: 100.0
       dos: 100.0
   3:
     name: stage3
-    start: 150
-    end: 199
+    start: 200
+    end: 349
+    lr: 0.0005
+    loss:
+      energy_per_atom: 10000.0
+      forces: 1000.0
+      dipole: 500.0
+      fourier_density:
+        weight: 100.0
+        smearing_widths: [3.0]
+      fourier_potential:
+        weight: 100.0
+        smearing_widths: [0.0, 1.5]
+      fourier_magnetization_density:
+        weight: 100.0
+        smearing_widths: [1.0]
+      fermi_level: 100.0
+      dos: 100.0
+  4:
+    name: stage4
+    start: 350
+    end: 499
     lr: 0.0003
     loss:
       energy_per_atom: 10000.0
@@ -136,27 +156,7 @@ train_schedule:
         weight: 100.0
         smearing_widths: [0.0, 1.5]
       fourier_magnetization_density:
-        weight: 10.0
-        smearing_widths: [1.0]
-      fermi_level: 100.0
-      dos: 100.0
-  4:
-    name: stage4
-    start: 200
-    end: 249
-    lr: 0.0001
-    loss:
-      energy_per_atom: 10000.0
-      forces: 1000.0
-      dipole: 500.0
-      fourier_density:
         weight: 100.0
-        smearing_widths: [3.0]
-      fourier_potential:
-        weight: 100.0
-        smearing_widths: [0.0, 1.5]
-      fourier_magnetization_density:
-        weight: 10.0
         smearing_widths: [1.0]
       fermi_level: 100.0
       dos: 100.0
