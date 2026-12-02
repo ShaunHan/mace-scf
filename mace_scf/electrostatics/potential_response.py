@@ -261,20 +261,18 @@ class AtomicResponse(nn.Module):
     label, whose total moment is not negative. The band edges and the density of states are those of the split
     states, the two spins of DFT together.
 
-    The splitting moves no charge and no energy: the charges and the energy of the response are those of the states
-    without it, and the moments are read from the states of the minimum like the band edges. The reason is the
-    exchange energy. In spin-polarized DFT the moments make the exchange field themselves. In the Stoner picture a
-    moment m in the field I m that it creates has the exchange energy -I m^2/4, minus a quarter of the splitting
-    times the moment, while the sum of the eigenvalues holds -I m^2/2, minus half the splitting times the moment,
-    and the double-counting term of the DFT energy adds the difference back. Here the splitting is read from the
-    surroundings and does not depend on the moments. A term -splitting*moment/2 would be the energy of a moment in
-    an applied field, twice the exchange energy, and a term -splitting*moment/4 would put the minimum at half the
-    moment: no convex energy has both the moment of the splitting and the exchange energy at its minimum. With one
-    magnetic state for every geometry, the magnetic energy is a function of the geometry like the rest of the energy,
-    and the local energy learns it from the energy and force labels. The -splitting*moment/2 term, in a model of
-    CoMoFeNiCu cells, was -0.42 eV per atom, 0.23 eV per atom apart from cell to cell, and a force of 0.10 eV/A on
-    every atom, which the local energy had to cancel, and the energy and force labels pulled on the splitting
-    against the magnetization label.
+    The split states are the states of the atom. They hold its charge and the energy of the response, and its band
+    edges, its density of states and its moment are read from them: the states that the labels of the bands train
+    are those that charge the atom, and the Fermi level of the cell, -dE/dQ, is where they are filled to. The
+    neutral level of the atom is split with its level, so an atom is neutral at its neutral level whatever its
+    splitting, and the energy of the response is that of charging the atoms from neutral, as without spin.
+
+    The energy of the moments of the neutral atoms is part of the local energy: with one magnetic state for every
+    geometry it is a function of the geometry, and the local energy learns it from the energy and force labels. A
+    splitting of the level alone would put the eigenvalues of the moments into the response without the double
+    counting of DFT: in a model of CoMoFeNiCu cells -0.42 eV per atom and a force of 0.10 eV/A on every atom. The
+    splitting is that of the geometry: like the shape of the states of the atom, it does not change as the atom
+    charges.
     """
 
     def __init__(self, num_scalars, num_vectors, num_layers, num_elements, num_sources, energy_range=ENERGY_RANGE,
@@ -379,18 +377,25 @@ class AtomicResponse(nn.Module):
     def spin_states(self, band, place, splitting):
         """The states of the two spins of every atom side by side (..., atoms, 2 energies): half the states band of
         the atom for each spin, and the level of the atom from each of them, place half the splitting lower from
-        its spin-up states and half higher from its spin-down states. Without a splitting, band and place as they
+        its spin-down states and half higher from its spin-up states. Without a splitting, band and place as they
         are."""
         if splitting is None:
             return band, place
         half = .5*splitting[..., None]
         return .5*torch.cat((band, band), -1), torch.cat((place-half, place+half), -1)
 
-    def charge(self, coefficients, level, opening, background, origin=None):
+    def charge(self, coefficients, level, opening, background, origin=None, splitting=None):
         """The charge of the atoms, their states from origin (zero if not given) to level on the energy grid, and
-        the density of states at level."""
+        the density of states at level. With a spin splitting, those of the split states: half the states of each
+        spin, level and origin half the splitting higher from those of spin up and half lower from those of spin
+        down."""
         w = self.dos_width
         origin = torch.zeros_like(level) if origin is None else origin
+        if splitting is not None:
+            half = .5*splitting
+            up = self.charge(coefficients, level+half, opening, background, origin+half)
+            down = self.charge(coefficients, level-half, opening, background, origin-half)
+            return .5*(up[0]+down[0]), .5*(up[1]+down[1])
         x, x0 = self.places(level, opening)/w, self.places(origin, opening)/w
         dq = (coefficients*(gaussian_step(x)-gaussian_step(x0))).sum(-1)*w+background*(level-origin)
         return dq, (coefficients*gaussian(x)).sum(-1)+background
@@ -401,8 +406,13 @@ class AtomicResponse(nn.Module):
         return .5*(self.charge(coefficients, level+.5*splitting, opening, background)[0]
                    - self.charge(coefficients, level-.5*splitting, opening, background)[0])
 
-    def energy(self, coefficients, level, origin, opening, background):
-        """The integral of the charge over the level, from origin to level."""
+    def energy(self, coefficients, level, origin, opening, background, splitting=None):
+        """The integral of the charge over the level, from origin to level; with a spin splitting, of the charge of
+        the split states."""
+        if splitting is not None:
+            half = .5*splitting
+            return .5*(self.energy(coefficients, level+half, origin+half, opening, background)
+                       + self.energy(coefficients, level-half, origin-half, opening, background))
         w = self.dos_width
         x, x0, span = self.places(level, opening)/w, self.places(origin, opening)/w, level-origin
         return (coefficients*(w*(gaussian_ramp(x)-gaussian_ramp(x0))
@@ -983,7 +993,7 @@ class PotentialResponse(ScaleShiftMACE):
         derivatives. The moments of order l >= 1, linear in their fields, are eliminated first (screen_moments).
         Returns the state, the local energy and the levels b_i + v_i - (Kp)_i - mu of the atoms.
         """
-        bias, dd_dE, coefficients, d0, amplitudes, band_offset, opening, _, background = response
+        bias, dd_dE, coefficients, d0, amplitudes, band_offset, opening, splitting, background = response
         mask, size, count = space.present, space.size, space.num_moments
         kernel, drive = space.multipole_terms()
         # The potential of the local amplitudes on the multipoles; with the drive, the field of each moment.
@@ -998,13 +1008,14 @@ class PotentialResponse(ScaleShiftMACE):
 
         def dual(p, mu, kp):
             delta = (base-kp-mu[:, None])*mask
-            held = self.response.energy(coefficients, delta+origin, origin, opening, background)
+            held = self.response.energy(coefficients, delta+origin, origin, opening, background, splitting)
             return -.5*(p*kp).sum(-1)-mu*charge-(held*mask).sum(-1)
 
         def linearized(delta):
             """The charges and the Fermi level of the responses linearized at the levels delta, and the charges of
             the responses themselves there."""
-            dq, n = self.response.charge(coefficients, delta+origin, opening, background, origin=origin)
+            dq, n = self.response.charge(coefficients, delta+origin, opening, background, origin=origin,
+                                         splitting=splitting)
             return *solve_charges(effective, drive_q, (dq-n*delta)*mask, n*mask, bias, charge, mask), dq*mask
         with torch.no_grad():
             # From the responses linearized at the Fermi level.
@@ -1042,7 +1053,7 @@ class PotentialResponse(ScaleShiftMACE):
         level = (bias+drive_q-(effective@charges[..., None]).squeeze(-1)-mu[:, None])*mask
         moments = charges if screening is None else torch.cat((charges, screened_moments(charges, d0, screening)), -1)
         field = applied+drive-(kernel@moments[..., None]).squeeze(-1)
-        held = self.response.energy(coefficients, level+origin, origin, opening, background)
+        held = self.response.energy(coefficients, level+origin, origin, opening, background, splitting)
         energy = ((charges*level-held-bias*charges).sum(-1)
                   + .5*((moments[:, size:]-d0)*field[:, size:]).sum(-1)-(moments*applied).sum(-1))
         state = torch.cat((moments.reshape(len(mask), count, size).transpose(1, 2), amplitudes), -1)
@@ -1098,9 +1109,8 @@ class PotentialResponse(ScaleShiftMACE):
         splitting, background = response[7], response[8]
         if splitting is not None:
             # The magnetic moments are read like the bands, at the held levels of the atoms: the magnetization
-            # density label trains the spin splitting and the states, and no charge and no energy moves with it
-            # (AtomicResponse). Its Fourier modes are those of the moments as points on the atoms, raw like the
-            # density.
+            # density label trains the spin splitting and the states, not the levels (AtomicResponse). Its Fourier
+            # modes are those of the moments as points on the atoms, raw like the density.
             moments = self.response.moments(response[2], aligned, opening, background, splitting)*space.present
             output.update(magnetic_moments=space.unpack(moments), magnetic_moment=moments.sum(-1),
                           fourier_magnetization_density=point_modes(moments, space)*space.ngrid)

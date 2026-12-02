@@ -46,7 +46,7 @@ ema_decay: 0.999
 clip_grad: 10.0
 eval_interval: 5
 patience: 4
-max_num_epochs: 250
+max_num_epochs: 500
 restart_latest: false
 save_cpu: true
 keep_checkpoints: true
@@ -77,10 +77,11 @@ train_schedule:
         weight: 100.0
         smearing_widths: [0.0, 1.5]
       fourier_magnetization_density:
-        weight: 100.0
+        weight: 10.0
         smearing_widths: [1.0]
       fermi_level: 100.0
       dos: 100.0
+      replay: 10.0
   1:
     name: stage1
     start: 10
@@ -97,10 +98,11 @@ train_schedule:
         weight: 100.0
         smearing_widths: [0.0, 1.5]
       fourier_magnetization_density:
-        weight: 100.0
+        weight: 10.0
         smearing_widths: [1.0]
       fermi_level: 100.0
       dos: 100.0
+      replay: 10.0
   2:
     name: stage2
     start: 50
@@ -117,15 +119,16 @@ train_schedule:
         weight: 100.0
         smearing_widths: [0.0, 1.5]
       fourier_magnetization_density:
-        weight: 100.0
+        weight: 10.0
         smearing_widths: [1.0]
       fermi_level: 100.0
       dos: 100.0
+      replay: 10.0
   3:
     name: stage3
     start: 200
     end: 349
-    lr: 0.0005
+    lr: 0.0001
     loss:
       energy_per_atom: 10000.0
       forces: 1000.0
@@ -137,15 +140,16 @@ train_schedule:
         weight: 100.0
         smearing_widths: [0.0, 1.5]
       fourier_magnetization_density:
-        weight: 100.0
+        weight: 10.0
         smearing_widths: [1.0]
       fermi_level: 100.0
       dos: 100.0
+      replay: 10.0
   4:
     name: stage4
     start: 350
     end: 499
-    lr: 0.0003
+    lr: 0.00001
     loss:
       energy_per_atom: 10000.0
       forces: 1000.0
@@ -157,7 +161,8 @@ train_schedule:
         weight: 100.0
         smearing_widths: [0.0, 1.5]
       fourier_magnetization_density:
-        weight: 100.0
+        weight: 10.0
         smearing_widths: [1.0]
       fermi_level: 100.0
       dos: 100.0
+      replay: 10.0

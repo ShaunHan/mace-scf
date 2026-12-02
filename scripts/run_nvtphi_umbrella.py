@@ -26,7 +26,7 @@ OXYGEN_PAIRS = {}                               # Optional {index: (O_id, O_id)}
                                                 # oxygen_pair, else chosen from the frame.
 MAX_WORKERS, REPLICAS = len(RUN_INDEXES), 1     # Workers share one visible GPU.
 DEVICE, ENABLE_CUEQ = 'cuda:0', True
-TARGET_U_SHE = 1.60                             # V vs SHE: <WF> = 4.44 eV + e U*.
+TARGET_U_SHE = 1.60                             # V vs SHE; sets V* = 4.44 + U* - <Delta>.
 # The dipole correction plane and the counter charge sheet, as fractions along the slab's non-periodic axis
 # (None takes them from each frame, else places them as in the reference data: the dipole plane in the middle of the
 # largest vacuum gap, the sheet 6 A above the outermost electrode atom, Ir and the O bound to it), and the Gaussian
@@ -37,12 +37,14 @@ FIXED_DEPTH, WALL_GAP, WALL_K = 6.5, 3.0, 10.0  # A, A, eV/A^2.
 O2_BOND, PAIR_CUTOFF = 1.60, 3.50               # A: an existing O2; adsorbate O to free O.
 R_MIN, R_MAX, WINDOW_SPACING = 1.20, 3.50, 0.10  # A: one grid of umbrella centers.
 UMBRELLA_K = 20.0                               # eV/A^2: thermal width 0.036 A at 300 K.
-RELAX_STEPS, ALIGN_STEPS = 1000, 3000           # 0.5 ps at Q = 0, then 1.5 ps averaging <Delta> for the windows.
-SHE_OFFSET = None                               # <Delta> in V that an earlier run printed skips the align stage.
-EQUIL_STEPS, SAMPLE_STEPS = 500, 1000           # 0.25 ps + 0.5 ps per window.
+RELAX_STEPS, ALIGN_STEPS = 4000, 40000          # 2 ps at Q = 0, then 20 ps at constant potential averaging <Delta>.
+# <Delta> in V. None: each run measures its own over ALIGN_STEPS, then holds V* fixed. A number skips the alignment
+# and gives every run the same V*.
+SHE_OFFSET = None
+EQUIL_STEPS, SAMPLE_STEPS = 2000, 8000          # 1 ps + 4 ps per window: 144 to 151 ps per run.
 TEMPERATURE_K, TIMESTEP_FS, FRICTION_PER_FS = 300.0, 0.5, 0.01
-LOGINTERVAL, SEED = 20, 7777                    # 10 fs records; stage lengths are multiples of it.
-MAX_CHARGE_E, MAX_TEMPERATURE_K, MAX_FORCE_EV_A = 1.0, 1000.0, 100.0
+LOGINTERVAL, TRAJECTORY_INTERVAL, SEED = 20, 400, 7777   # 10 fs records, 0.2 ps frames (the restart points).
+MAX_CHARGE_E, MAX_TEMPERATURE_K, MAX_FORCE_EV_A = 1.5, 1000.0, 100.0   # Stops for an instability only.
 # -------------------------------------------------------------------------- #
 PHYSICAL = ('TARGET_U_SHE DIPOLE_CORRECTION_FRACTION COUNTER_CHARGE_FRACTION COUNTER_CHARGE_WIDTH CAPACITANCE '
             'TAUPHI_FS FIXED_DEPTH WALL_GAP WALL_K O2_BOND PAIR_CUTOFF R_MIN R_MAX WINDOW_SPACING UMBRELLA_K '
@@ -202,8 +204,8 @@ def make_stages(distance):
     for window, center in enumerate(centers):
         stages += [dict(stage=f'{direction} {phase}', window=window, center_A=float(center), steps=steps)
                    for phase, steps in (('equil', EQUIL_STEPS), ('sample', SAMPLE_STEPS))]
-    if any(stage['steps'] % LOGINTERVAL for stage in stages):
-        raise ValueError('Stage lengths must be multiples of LOGINTERVAL')
+    if TRAJECTORY_INTERVAL % LOGINTERVAL or any(stage['steps'] % TRAJECTORY_INTERVAL for stage in stages):
+        raise ValueError('Stage lengths must be multiples of TRAJECTORY_INTERVAL, and that of LOGINTERVAL')
     return stages
 
 
@@ -327,6 +329,8 @@ def simulate(source, index, replica, model_file, model_sha, directory):
                 if stream.tell() == 0:
                     writer.writeheader()
             writer.writerow(row)
+            if dyn.nsteps % TRAJECTORY_INTERVAL:
+                return
             frame = atoms.copy()
             frame.set_constraint([])
             frame.info['restart'] = dict(step=dyn.nsteps, stage=stage_id, done=dyn.nsteps-start,
@@ -344,8 +348,8 @@ def simulate(source, index, replica, model_file, model_sha, directory):
                   f'{stage["steps"]-done} steps', flush=True)
             dyn.run(stage['steps']-done)
             stage_id, done = stage_id+1, 0
-    print(f'Complete at step {dyn.nsteps}: the windows sampled <U> = {dyn.sampled_potential:+.4f} V vs SHE with '
-          f'<Delta> = {dyn.sampled_offset:.5f} V, the SHE_OFFSET of later runs', flush=True)
+    print(f'Complete at step {dyn.nsteps}: held V* = {dyn.target_cell_voltage:.3f} V and sampled <U> = '
+          f'{dyn.sampled_potential:+.3f} V vs SHE with <Delta> = {dyn.sampled_offset:.3f} V', flush=True)
 
 
 def run_one(source, index, replica, model_file, model_sha, directory):
