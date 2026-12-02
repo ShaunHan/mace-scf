@@ -1,70 +1,134 @@
 #!/usr/bin/env python3
-"""Constant potential MD of Pt(111) in water with MACE-VOLT at N_RUNS potentials, evenly spaced from the experimental
-PZC U_EXP to the PZC <U>_0 of the fixed zero charge run, all from its last frame, in parallel:
-    python extract_pzc_q0.py       pzc_q0.json and start_q0.traj from run_md_Pt.py (running or finished)
-    python run_nvtphi_md.py
+"""Constant potential MD of Pt(111) in water with MACE-VOLT at N_RUNS potentials U*, evenly spaced from the experimental
+PZC U_EXP to the PZC <U>_0 of the fixed Q = 0 runs of run_nvt_md.py, all from one of their frames and in parallel.
+
 Each run holds V* = 4.44 V + U* - <Delta phi_vac-cc>_0 between the electrode and the counter charge sheet with
-NVTPhiLangevin (Deissenbeck et al., PRL 126, 136803, Eq. 7). One <Delta>_0 serves all runs, so the run at U* = <U>_0
-holds V* = <dE/dQ>_0. The potentials are stored in OUTPUT_ROOT/plan.json at the first start, and a second start
-continues every run from its own trajectory. At the end, per run, it gives <Q>, <U> and the capacitance var(Q)/kT,
-and over all runs the fit <Q> = C (U* - U_PZC).
+NVTPhiLangevin (Deissenbeck et al., PRL 126, 136803, Eq. 7). <U>_0 and <Delta phi_vac-cc>_0 are the averages over all
+files Q0_CSV matches, one <Delta>_0 for all runs, so the run at U* = <U>_0 holds V* = <dE/dQ>_0. The first start
+stores the potentials in OUTPUT_ROOT/plan.json and the start frame in OUTPUT_ROOT/start.traj; a later start continues
+every run from its own md.traj. At the end, per run: <Q>, <U> and the capacitance var(Q)/kT; over all runs: the fit
+<Q> = C (U* - U_PZC).
 """
+import glob
 import json
 import multiprocessing as mp
 import os
 import traceback
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 for _name in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
     os.environ[_name] = '1'
 import numpy as np
 from ase import units
-from ase.io import read
-
-import run_md_Pt as md   # model, temperature, time step, start frame handling, CSV records and jackknife
+from ase.constraints import FixCom
+from ase.io import read, write
+from ase.io.trajectory import Trajectory
 
 # ------------------------------ user settings ------------------------------ #
-Q0_JSON, START_FILE = 'pzc_q0.json', 'start_q0.traj'   # from extract_pzc_q0.py
-U_EXP = 0.30                      # V vs SHE: experimental PZC of Pt(111), zero-ion limit (see run_nvtphi_md_Pt_2.py)
-N_RUNS = 10                       # potentials from U_EXP to <U>_0, evenly spaced, both included
+Q0_CSV, Q0_TRAJ = 'nvt_md/run_*/md.csv', 'nvt_md/run_0/md.traj'  # run_nvt_md.py: all replicas, the start frame
+Q0_EQUILIBRATION_PS = 100.0                     # their samples before this are left out of <U>_0 and <Delta>_0
+MODEL_FILE = '/fs/cephfs/data/qm_inorganics/shuang/electrocatalysis/Pt_111/ml_training/final_training_3/models/fit_0_stage4.model'
 OUTPUT_ROOT = 'nvtphi_md'
-MAX_WORKERS = N_RUNS              # workers share one visible GPU
-DEVICE, ENABLE_CUEQ = 'cuda:0', True
-CAPACITANCE, TAUPHI_FS = 0.05, 100.0              # C0 (e/V, whole cell) and tau set only the charge relaxation.
-EQUILIBRATION_PS, PRODUCTION_PS = 250.0, 2000.0
-MAX_CHARGE_E = 1.0                # stop a run if |Q| exceeds it: the model has left its range
+U_EXP, N_RUNS = 0.30, 10                        # V vs SHE: experimental PZC of Pt(111); potentials U_EXP..<U>_0
+MAX_WORKERS = N_RUNS                            # Workers share one visible GPU.
+DEVICE, DTYPE, ENABLE_CUEQ = 'cuda', 'float64', True
+CAPACITANCE, TAUPHI_FS = 0.05, 100.0            # C0 (e/V, whole cell) and tau set only the charge relaxation.
+TEMPERATURE_K, TIMESTEP_FS, FRICTION_PER_FS = 300.0, 0.5, 0.01
+EQUILIBRATION_PS, PRODUCTION_PS = 100.0, 900.0    # 1000 ps = 2e6 steps per run
+SAMPLE_INTERVAL, TRAJECTORY_INTERVAL, SEED = 20, 1000, 7777
+MAX_CHARGE_E = 1.0                              # Stop a run if |Q| exceeds it: the model has left its range.
+SHE_ABSOLUTE_V = 4.44                           # absolute SHE potential (Trasatti, IUPAC)
 # -------------------------------------------------------------------------- #
+COLUMNS = ['step', 'time_ps', 'charge_e', 'temperature_K', 'energy_eV', 'work_function_eV', 'fermi_level_eV',
+           'vacuum_potential_V', 'dE_dQ_V', 'drop_V', 'U_SHE_V']
+
+
+def jackknife(x, blocks=10):
+    """Mean of x and its jackknife error over contiguous blocks."""
+    parts = np.array_split(np.arange(len(x)), blocks)
+    leave = np.array([np.delete(x, part).mean() for part in parts])
+    return [float(x.mean()), float(np.sqrt((blocks-1)/blocks*((leave-leave.mean())**2).sum()))]
+
+
+def samples(path, start_ps):
+    d = np.atleast_1d(np.genfromtxt(path, delimiter=',', names=True, invalid_raise=False))
+    return d[d['time_ps'] > start_ps]
+
+
+def make_plan(root):
+    """The potentials and the start frame, fixed at the first start."""
+    if (root/'plan.json').exists():
+        return json.loads((root/'plan.json').read_text())
+    paths = sorted(glob.glob(Q0_CSV))
+    d = np.concatenate([samples(path, Q0_EQUILIBRATION_PS) for path in paths]) if paths else []
+    if len(d) < 1000:
+        raise SystemExit(f'{len(d)} samples after {Q0_EQUILIBRATION_PS} ps in {Q0_CSV}: run the fixed Q = 0 MD longer')
+    u0, delta0 = jackknife(d['U_SHE_V']), jackknife(d['drop_V'])
+    try:
+        frame = read(Q0_TRAJ, index=-1)
+    except Exception:                           # the frame the running Q = 0 job is writing
+        frame = read(Q0_TRAJ, index=-2)
+    frame.info.update(total_charge=0., counter_charge=0., md_step=0)
+    write(root/'start.traj', frame)
+    runs = [dict(U_target_V=float(u), V_target_V=float(SHE_ABSOLUTE_V+u-delta0[0]), folder=f'U_{u:+.3f}')
+            for u in np.linspace(U_EXP, u0[0], N_RUNS)]
+    plan = dict(q0_samples=len(d), U0_SHE_V=u0, delta0_V=delta0, dE_dQ0_V=jackknife(d['dE_dQ_V']), runs=runs)
+    (root/'plan.json').write_text(json.dumps(plan, indent=1))
+    return plan
 
 
 def calculator():
     import torch
     from mace_scf.calculators.potential_response import MACEPotentialResponse
     torch.set_num_threads(1)
-    return MACEPotentialResponse(model_path=md.MODEL_FILE, device=DEVICE, default_dtype=md.DTYPE,
-                                 constant_potential=True, enable_cueq=ENABLE_CUEQ)
+    return MACEPotentialResponse(model_path=MODEL_FILE, device=DEVICE, default_dtype=DTYPE, constant_potential=True,
+                                 enable_cueq=ENABLE_CUEQ)
 
 
-def simulate(k, voltage, output):
+def simulate(k, voltage, directory):
     from mace_scf.md import NVTPhiLangevin
-    atoms, step = md.start(output, START_FILE)
+    traj_path, csv_path = directory/'md.traj', directory/'md.csv'
+    resume = traj_path.exists() and len(Trajectory(traj_path)) > 0
+    atoms = read(traj_path if resume else directory.parent/'start.traj', index=-1)
+    step = int(atoms.info['md_step']) if resume else 0
+    atoms.set_constraint(FixCom())              # the thermostat noise would move the cell against the sheet
     atoms.calc = calculator()
+    dyn = NVTPhiLangevin(atoms, TIMESTEP_FS*units.fs, temperature_K=TEMPERATURE_K, friction=FRICTION_PER_FS/units.fs,
+                         cell_voltage=voltage, C0=CAPACITANCE, tauphi=TAUPHI_FS*units.fs, fixcm=False,
+                         rng=np.random.default_rng([SEED, k, step]))
+    dyn.nsteps = step
+    kept = [line for line in csv_path.read_text().splitlines()[1:] if int(line.split(',')[0]) <= step] if resume else []
+    csv_path.write_text('\n'.join([','.join(COLUMNS)]+kept)+'\n')
     print(f'run {k}: V* = {voltage:.4f} V from MD step {step}', flush=True)
-    dyn = NVTPhiLangevin(atoms, md.TIMESTEP_FS*units.fs, temperature_K=md.TEMPERATURE_K,
-                         friction=md.FRICTION_PER_FS/units.fs, cell_voltage=voltage, C0=CAPACITANCE,
-                         tauphi=TAUPHI_FS*units.fs, fixcm=False, rng=np.random.default_rng([md.SEED, k, step]))
+    with ExitStack() as stack:
+        stream = stack.enter_context(csv_path.open('a', buffering=1))
+        trajectory = stack.enter_context(Trajectory(traj_path, 'a'))
+        last = step if resume else -1
 
-    def guard():
-        if abs(dyn.electrode_charge) > MAX_CHARGE_E:
-            raise RuntimeError(f'|Q| = {abs(dyn.electrode_charge):.3f} e exceeds MAX_CHARGE_E: the model has left its '
-                               'range')
+        def record():
+            nonlocal last
+            n = dyn.nsteps
+            if n <= last:
+                return                          # ASE also observes the first step of a run
+            last, r, charge = n, atoms.calc.results, dyn.electrode_charge
+            if abs(charge) > MAX_CHARGE_E:
+                raise RuntimeError(f'Stopped at step {n}: |Q| = {abs(charge):.3f} e exceeds MAX_CHARGE_E')
+            phi, v = float(r['work_function']), float(r['cell_voltage'])
+            stream.write(','.join(f'{x:.10g}' for x in (
+                n, n*TIMESTEP_FS/1000., charge, atoms.get_temperature(), float(r['energy']), phi,
+                float(r['fermi_level']), float(r['vacuum_potential']), v, phi-v, phi-SHE_ABSOLUTE_V))+'\n')
+            if n % TRAJECTORY_INTERVAL == 0:
+                atoms.info['md_step'] = n
+                trajectory.write(atoms)
 
-    dyn.attach(guard, interval=md.SAMPLE_INTERVAL)
-    md.simulate(dyn, output, step, round((EQUILIBRATION_PS+PRODUCTION_PS)*1000/md.TIMESTEP_FS))
+        dyn.attach(record, interval=SAMPLE_INTERVAL)
+        record()
+        dyn.run(max(round((EQUILIBRATION_PS+PRODUCTION_PS)*1000/TIMESTEP_FS)-step, 0))
 
 
-def run_one(k, u_star, voltage, output):
-    directory = Path(output).parent
+def run_one(k, voltage, directory):
+    directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     lock = directory/'running.lock'
     try:
@@ -75,7 +139,7 @@ def run_one(k, u_star, voltage, output):
     try:
         with open(directory/'run.log', 'a', buffering=1) as log, redirect_stdout(log), redirect_stderr(log):
             try:
-                simulate(k, voltage, output)
+                simulate(k, voltage, directory)
             except Exception:
                 traceback.print_exc()
                 raise
@@ -84,24 +148,24 @@ def run_one(k, u_star, voltage, output):
     return k
 
 
-def summary(plan, cell_area):
-    kT, uc, rows = units.kB*md.TEMPERATURE_K, md.UC_PER_CM2/cell_area, []
-    for k, (u_star, voltage, output) in enumerate(plan):
-        if not Path(f'{output}.csv').exists():
+def summary(root, plan):
+    atoms = read(root/'start.traj')
+    kT, uc = units.kB*TEMPERATURE_K, 1602.176634/np.linalg.norm(np.cross(atoms.cell[0], atoms.cell[1]))
+    rows = []
+    for run in plan['runs']:
+        path = root/run['folder']/'md.csv'
+        d = samples(path, EQUILIBRATION_PS) if path.exists() else []
+        if len(d) < 20:
             continue
-        d = md.production(output, EQUILIBRATION_PS)
-        n = len(d['step'])
-        if n < 20:
-            continue
-        q, u = (md.jackknife(lambda m, x=d[name]: x[m].mean(), n) for name in ('charge_e', 'U_SHE_V'))
-        rows.append(dict(run=k, U_target_V=u_star, V_target_V=voltage, samples=n, charge_e=q, U_SHE_V=u,
-                         dE_dQ_minus_target_V=float(d['dE_dQ_V'].mean()-voltage),
-                         capacitance_e_per_V=float(d['charge_e'].var()/kT)))
-        print(f'U* = {u_star:+.4f} V (V* = {voltage:.4f} V), {n} samples: <Q> = {q[0]:+.4f} +- {q[1]:.4f} e '
-              f'({q[0]*uc:+.2f} microC/cm2), <U> = {u[0]:+.4f} +- {u[1]:.4f} V, <dE/dQ> - V* = '
-              f'{rows[-1]["dE_dQ_minus_target_V"]:+.4f} V, var(Q)/kT = {rows[-1]["capacitance_e_per_V"]:.3f} e/V '
-              f'= {rows[-1]["capacitance_e_per_V"]*uc:.1f} microF/cm2', flush=True)
-    result = dict(runs=rows, area_A2=cell_area)
+        q, u = jackknife(d['charge_e']), jackknife(d['U_SHE_V'])
+        rows.append(dict(run, samples=len(d), charge_e=q, U_SHE_V=u, capacitance_e_per_V=float(d['charge_e'].var()/kT),
+                         dE_dQ_minus_target_V=float(d['dE_dQ_V'].mean()-run['V_target_V'])))
+        print(f'U* = {run["U_target_V"]:+.4f} V (V* = {run["V_target_V"]:.4f} V), {len(d)} samples: <Q> = '
+              f'{q[0]:+.4f} +- {q[1]:.4f} e ({q[0]*uc:+.2f} microC/cm2), <U> = {u[0]:+.4f} +- {u[1]:.4f} V, '
+              f'<dE/dQ> - V* = {rows[-1]["dE_dQ_minus_target_V"]:+.4f} V, var(Q)/kT = '
+              f'{rows[-1]["capacitance_e_per_V"]:.3f} e/V = {rows[-1]["capacitance_e_per_V"]*uc:.1f} microF/cm2',
+              flush=True)
+    result = dict(plan, runs=rows)
     if len(rows) >= 4:
         x = np.array([r['U_target_V'] for r in rows])
         y, s = np.array([r['charge_e'] for r in rows]).T
@@ -110,28 +174,25 @@ def summary(plan, cell_area):
         error = np.sqrt(cov[1, 1]/c**2+a**2*cov[0, 0]/c**4-2*a*cov[0, 1]/c**3)
         result.update(U_PZC_SHE_V=[float(pzc), float(error)], capacitance_e_per_V=[float(c), float(np.sqrt(cov[0, 0]))])
         print(f'Fit <Q> = C (U* - U_PZC) over {len(rows)} runs: U_PZC = {pzc:.4f} +- {error:.4f} V vs SHE, '
-              f'C = {c:.3f} e/V = {c*uc:.1f} microF/cm2', flush=True)
-    with open(Path(OUTPUT_ROOT)/'summary.json', 'w') as stream:
-        json.dump(result, stream, indent=1)
+              f'C = {c:.3f} e/V = {c*uc:.1f} microF/cm2 (fixed Q = 0: <U>_0 = {plan["U0_SHE_V"][0]:.4f} +- '
+              f'{plan["U0_SHE_V"][1]:.4f} V)', flush=True)
+    (root/'summary.json').write_text(json.dumps(result, indent=1))
 
 
 def main():
     root = Path(OUTPUT_ROOT)
     root.mkdir(exist_ok=True)
-    if (root/'plan.json').exists():                  # a restart keeps the potentials of the first start
-        plan = json.loads((root/'plan.json').read_text())
-    else:
-        q0 = json.loads(Path(Q0_JSON).read_text())
-        u_pzc, delta = q0['U_SHE_V'][0], q0['drop_V'][0]
-        plan = [(float(u), md.SHE_ABSOLUTE_V+float(u)-delta, str(root/f'U_{u:+.3f}'/'nvtphi'))
-                for u in np.linspace(U_EXP, u_pzc, N_RUNS)]
-        (root/'plan.json').write_text(json.dumps(plan, indent=1))
-        print(f'<U>_0 = {u_pzc:.4f} V vs SHE, <Delta phi_vac-cc>_0 = {delta:.4f} V', flush=True)
-    for k, (u_star, voltage, output) in enumerate(plan):
-        print(f'run {k}: U* = {u_star:+.4f} V vs SHE, V* = {voltage:.4f} V -> {output}.csv', flush=True)
+    plan = make_plan(root)
+    print(f'Fixed Q = 0: <U>_0 = {plan["U0_SHE_V"][0]:.4f} V vs SHE, <Delta phi_vac-cc>_0 = {plan["delta0_V"][0]:.4f} '
+          f'V, <dE/dQ>_0 = {plan["dE_dQ0_V"][0]:.4f} V from {plan["q0_samples"]} samples', flush=True)
+    for k, run in enumerate(plan['runs']):
+        print(f'run {k}: U* = {run["U_target_V"]:+.4f} V vs SHE, V* = {run["V_target_V"]:.4f} V -> '
+              f'{root/run["folder"]}', flush=True)
     failures = []
-    with ProcessPoolExecutor(max_workers=min(MAX_WORKERS, len(plan)), mp_context=mp.get_context('spawn')) as pool:
-        jobs = {pool.submit(run_one, k, *job): k for k, job in enumerate(plan)}
+    with ProcessPoolExecutor(max_workers=min(MAX_WORKERS, len(plan['runs'])),
+                             mp_context=mp.get_context('spawn')) as pool:
+        jobs = {pool.submit(run_one, k, run['V_target_V'], str(root/run['folder'])): k
+                for k, run in enumerate(plan['runs'])}
         for job in as_completed(jobs):
             try:
                 job.result()
@@ -139,7 +200,7 @@ def main():
             except Exception as error:
                 failures.append(jobs[job])
                 print(f'run {jobs[job]}: failed: {error}', flush=True)
-    summary(plan, md.area(read(START_FILE)))
+    summary(root, plan)
     if failures:
         raise SystemExit(f'Failed runs: {failures}; see their run.log')
 
