@@ -42,11 +42,11 @@ lr_scheduler_gamma: 1.0
 weight_decay: 0.001
 field_block_weight_decay: 0.01
 ema: true
-ema_decay: 0.99
+ema_decay: 0.999
 clip_grad: 10.0
 eval_interval: 5
-patience: 1000
-max_num_epochs: 301
+patience: 4
+max_num_epochs: 500
 restart_latest: false
 save_cpu: true
 keep_checkpoints: true
@@ -81,7 +81,7 @@ train_schedule:
   1:
     name: stage2
     start: 50
-    end: 149
+    end: 199
     lr: 0.001
     loss:
       energy_per_atom: 1000.0
@@ -100,11 +100,11 @@ train_schedule:
       dos: 100.0
   2:
     name: stage3
-    start: 150
-    end: 249
-    lr: 0.001
+    start: 200
+    end: 349
+    lr: 0.0005
     loss:
-      energy_per_atom: 1000.0
+      energy_per_atom: 10000.0
       forces: 1000.0
       dipole: 500.0
       fourier_density:
@@ -120,11 +120,11 @@ train_schedule:
       dos: 100.0
   3:
     name: stage4
-    start: 250
-    end: 300
-    lr: 0.0005
+    start: 350
+    end: 499
+    lr: 0.0001
     loss:
-      energy_per_atom: 1000.0
+      energy_per_atom: 10000.0
       forces: 1000.0
       dipole: 500.0
       fourier_density:

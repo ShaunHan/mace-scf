@@ -42,11 +42,11 @@ lr_scheduler_gamma: 1.0
 weight_decay: 0.001
 field_block_weight_decay: 0.01
 ema: true
-ema_decay: 0.99
+ema_decay: 0.999
 clip_grad: 10.0
 eval_interval: 5
-patience: 1000
-max_num_epochs: 301
+patience: 4
+max_num_epochs: 250
 restart_latest: false
 save_cpu: true
 keep_checkpoints: true
@@ -62,16 +62,12 @@ multiheads_finetuning: true
 pt_train_file: /fs/cephfs/data/qm_inorganics/shuang/electrocatalysis/CoMoFeNiCuNH/ml_training/data/replay/pt_train.xyz
 train_schedule:
   0:
-    name: heads
+    name: warmup
     start: 0
     end: 9
-    lr: 0.001
-    embedding_lr: 0.0
-    interactions_decay_lr: 0.0
-    interactions_no_decay_lr: 0.0
-    products_lr: 0.0
+    lr: 0.0001
     loss:
-      energy_per_atom: 100.0
+      energy_per_atom: 1000.0
       forces: 1000.0
       dipole: 10.0
       fourier_density:
@@ -92,7 +88,7 @@ train_schedule:
     end: 49
     lr: 0.001
     loss:
-      energy_per_atom: 100.0
+      energy_per_atom: 1000.0
       forces: 1000.0
       dipole: 10.0
       fourier_density:
@@ -113,7 +109,7 @@ train_schedule:
     end: 149
     lr: 0.001
     loss:
-      energy_per_atom: 1000.0
+      energy_per_atom: 10000.0
       forces: 1000.0
       dipole: 100.0
       fourier_density:
@@ -131,14 +127,10 @@ train_schedule:
   3:
     name: stage3
     start: 150
-    end: 249
-    lr: 0.001
-    embedding_lr: 0.0001
-    interactions_decay_lr: 0.0001
-    interactions_no_decay_lr: 0.0001
-    products_lr: 0.0001
+    end: 199
+    lr: 0.0003
     loss:
-      energy_per_atom: 1000.0
+      energy_per_atom: 10000.0
       forces: 1000.0
       dipole: 500.0
       fourier_density:
@@ -155,15 +147,11 @@ train_schedule:
       replay: 1.0
   4:
     name: stage4
-    start: 250
-    end: 300
-    lr: 0.0005
-    embedding_lr: 0.00005
-    interactions_decay_lr: 0.00005
-    interactions_no_decay_lr: 0.00005
-    products_lr: 0.00005
+    start: 200
+    end: 249
+    lr: 0.0001
     loss:
-      energy_per_atom: 1000.0
+      energy_per_atom: 10000.0
       forces: 1000.0
       dipole: 500.0
       fourier_density:
