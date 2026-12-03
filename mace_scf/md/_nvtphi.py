@@ -13,9 +13,10 @@ class NVTPhiMixin:
     """Thermopotentiostat on the electrode charge Q, the energy-conjugate of the cell voltage.
 
     Q and the counter charge -Q are extended coordinates of Omega(R, Q) = E(R, Q, -Q) - e V* Q (Deissenbeck et
-    al., PRL 126, 136803), with V = dE/dQ. At fixed R, before every step, Q makes the exact Ornstein-Uhlenbeck
+    al., PRL 126, 136803), with V = dE/dQ. At fixed R, before every step, Q makes the Ornstein-Uhlenbeck
     move Q' = Q - C0 (V - V*) (1 - g) + sqrt(kT C0 (1 - g^2)) xi, g = exp(-dt/tauphi), whose stationary weight is
-    exp(-Omega/kT) for any C0. U_SHE = WF/e - 4.44 V and Delta = WF - eV, so a target U* runs at
+    exp(-Omega/kT) for any C0 when dt << tauphi, and at any dt when V is linear in Q with slope 1/C0. U_SHE =
+    WF/e - 4.44 V and Delta = WF - eV, so a target U* runs at
     V* = 4.44 V + U* - <Delta>/e. Delta, the potential of the vacuum over the counter charge, is the drop across the
     water beyond the counter charge and its surface. It fluctuates with the water and only its mean enters V*,
     which stays constant while the run samples. <Delta> is given (she_offset), or it is the time average of Delta
@@ -150,7 +151,7 @@ class NVTPhiMixin:
             # The time average of Delta over alignment_time at constant potential, then frozen in V*.
             self.averaged_time += self.dt
             self.mean_offset += self.dt / self.averaged_time * (offset - self.mean_offset)
-            self.aligned = self.averaged_time >= self.alignment_time
+            self.aligned = self.averaged_time >= self.alignment_time-.5*self.dt
         else:
             # At fixed V*, the average of Delta that gives the potential the run samples.
             self.sampled_time += self.dt

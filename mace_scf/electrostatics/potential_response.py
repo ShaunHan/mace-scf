@@ -377,7 +377,7 @@ class AtomicResponse(nn.Module):
     def spin_states(self, band, place, splitting):
         """The states of the two spins of every atom side by side (..., atoms, 2 energies): half the states band of
         the atom for each spin, and the level of the atom from each of them, place half the splitting lower from
-        its spin-down states and half higher from its spin-up states. Without a splitting, band and place as they
+        its spin-up states and half higher from its spin-down states. Without a splitting, band and place as they
         are."""
         if splitting is None:
             return band, place
@@ -387,14 +387,14 @@ class AtomicResponse(nn.Module):
     def charge(self, coefficients, level, opening, background, origin=None, splitting=None):
         """The charge of the atoms, their states from origin (zero if not given) to level on the energy grid, and
         the density of states at level. With a spin splitting, those of the split states: half the states of each
-        spin, level and origin half the splitting higher from those of spin up and half lower from those of spin
+        spin, level and origin half the splitting lower from those of spin up and half higher from those of spin
         down."""
         w = self.dos_width
         origin = torch.zeros_like(level) if origin is None else origin
         if splitting is not None:
             half = .5*splitting
-            up = self.charge(coefficients, level+half, opening, background, origin+half)
-            down = self.charge(coefficients, level-half, opening, background, origin-half)
+            up = self.charge(coefficients, level-half, opening, background, origin-half)
+            down = self.charge(coefficients, level+half, opening, background, origin+half)
             return .5*(up[0]+down[0]), .5*(up[1]+down[1])
         x, x0 = self.places(level, opening)/w, self.places(origin, opening)/w
         dq = (coefficients*(gaussian_step(x)-gaussian_step(x0))).sum(-1)*w+background*(level-origin)
@@ -580,9 +580,6 @@ class FourierSpace:
         self.radial = torch.exp(-.5*k2[..., None]*model.source_widths.to(positions).square())*inside
         self.poisson = -selected(self.coulomb)
         self.zn = ((self.pack(positions)-self.origin[:, None])*self.normal[:, None]).sum(-1)*self.present
-        self.slab_ramp = selected(torch.view_as_real(self.ramp(-self.slab_factor)))
-        # The fixed field of the solve: the applied field and the counter charge.
-        self.fixed = selected(torch.view_as_real(self.ramp(self.field)+self.counter_potential))
         self.counter_coulomb = selected(torch.view_as_real(-self.coulomb*self.counter_density))
         self.kernels = coefficient_kernels(self, (2*math.pi)**1.5*self.width**3)
 
@@ -757,14 +754,6 @@ def point_modes(values, space):
     modes = space.expand(torch.cat((cosine, -sine), -1))
     total = torch.stack(((space.k2 == 0)*values.sum(-1, keepdim=True), torch.zeros_like(space.k2)), -1)
     return (modes+total)/space.volume[:, None, None]
-
-
-def normal_dipole(state, space):
-    """The dipole of the multipoles of each graph along the normal of its slab, from the dipole correction plane."""
-    dipole = state[..., 0]*space.zn
-    if space.max_l > 0:
-        dipole = dipole+(state[..., 1:4]*space.width*space.normal[:, None]).sum(-1)
-    return dipole.sum(-1)
 
 
 def moment_projection(total, space):

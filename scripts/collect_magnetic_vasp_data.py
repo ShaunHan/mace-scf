@@ -1,5 +1,5 @@
-"""Collect training labels directly from spin-polarized VASP outputs, with the magnetization density
-(scripts/dft_restarts.py). Edit the settings below."""
+"""Collect training labels directly from spin-polarized VASP outputs (ISPIN = 2), with the magnetization
+density. Edit the settings below."""
 from pathlib import Path
 import json
 import multiprocessing as mp

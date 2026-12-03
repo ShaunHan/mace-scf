@@ -466,7 +466,7 @@ def get_fermi_level_offset(dataloader, args, device):
         num_values += 1
 
     if num_values == 0:
-        # Neutral bulk sets, such as band gap sets, have no Fermi level labels.
+        # No training frame carries a Fermi level label.
         logging.info("No Fermi level data found, using Fermi level offset 0")
         return 0.0
 

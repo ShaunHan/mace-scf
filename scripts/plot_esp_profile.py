@@ -114,7 +114,7 @@ def save_plot(atoms, curves, summary, sigma, index):
     axes[1].set_title('Work function: '+', '.join(f'{label} {work[name]:.3f} eV' for name, label in
                                                   (('dft', 'DFT'), ('model', 'MACE-VOLT')) if name in work)
                       + rf'; Fourier modes $|k|\leq{summary["kmax"]:.2f}$ $\AA^{{-1}}$', fontsize=9)
-    axes[1].set_ylabel(r'Total ESP $\phi-E_\mathrm{F}$ (V)')
+    axes[1].set_ylabel(r'Total ESP $\phi-\mu/e$ (V)')
     axes[2].set_ylabel(r'Deformation ESP $\Delta\phi$ (V)')
     axes[-1].set_xlabel(r'$z$ ($\AA$)')
     figure.subplots_adjust(left=.13, right=.98, bottom=.08, top=.94)

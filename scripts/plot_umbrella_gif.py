@@ -11,9 +11,8 @@ Read run.json, md.csv and md.traj of scripts/run_nvtphi_umbrella.py from the SAM
 replica directory, umbrella_<index>/replica_<replica> (or the given folder itself).
 The GIF is rendered at FIGSIZE * DPI pixels; GIF has no physical DPI metadata.
 Only the display is repeated/reimaged. Charges and energies refer to the
-original simulation cell. The energy trace is not a free-energy profile.
-The movie ends BEFORE the first release observation; the unrestrained tail
-is excluded from both the atomic frames and every plotted trace.
+original simulation cell. The energy trace is the model energy without the
+umbrella bias, as md.csv logs it; it is not a free-energy profile.
 O1 and O2 label the two oxygen IDs in run.json, in that order.
 """
 from __future__ import annotations
@@ -49,7 +48,6 @@ ROTATION = "-56z,-73x,0y"           # Oblique box of the original movies; "auto"
 REPEAT = (2, 2, 1)
 BACKGROUND_ATOM_ALPHA = 0.70
 REFERENCE_SHIFT_V = 4.44            # U vs SHE = cell voltage + frozen alignment - 4.44
-ENERGY_MODE = "bias_removed"        # "logged" also available
 PAIR_COLORS = ("#D71920", "#E8392F")
 ELEMENT_COLORS = {"Ir": "#527A99", "O": "#D87870", "H": "#E9EDF0"}
 # ------------------------------------------------------------------------ #
@@ -81,7 +79,7 @@ def configure_style(font_path):
     return str(path)
 
 
-def load_run(folder, reference_shift, energy_mode):
+def load_run(folder, reference_shift):
     protocol = json.loads((folder / "run.json").read_text())
     if "pair" not in protocol or "stages" not in protocol:
         raise ValueError("This script expects a run.json of scripts/run_nvtphi_umbrella.py.")
@@ -89,16 +87,6 @@ def load_run(folder, reference_shift, energy_mode):
         rows = list(csv.DictReader(stream))
     if not rows:
         raise ValueError("md.csv is empty.")
-    release_start = next((i for i, row in enumerate(rows)
-                          if row["stage"].strip().lower() == "release"), len(rows))
-    excluded = len(rows) - release_start
-    rows = rows[:release_start]
-    if not rows:
-        raise ValueError("No restrained umbrella observations precede the release.")
-    if excluded:
-        print(f"Excluded {excluded} release observations; "
-              f"movie ends at step {rows[-1]['step']} "
-              f"({float(rows[-1]['time_fs'])/1000:.3f} ps).")
     def column(name):
         return np.array([float(row[name]) for row in rows])
     steps = column("step").astype(np.int64)
@@ -111,7 +99,7 @@ def load_run(folder, reference_shift, energy_mode):
         column("charge_e"),
         column("temperature_K"),
         column("distance_A"),
-        column("energy_model_eV") - (column("bias_eV") if energy_mode == "bias_removed" else 0.),
+        column("energy_model_eV"),
     ])
     time_ps = column("time_fs") / 1000.
     if not np.isfinite(traces).all() or not np.isfinite(time_ps).all():
@@ -287,7 +275,6 @@ def main():
                         help="auto, or an ASE angle string, e.g. --rotation=-35z,-73x,0y")
     parser.add_argument("--font", default=FONT_PATH)
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--energy", choices=("bias_removed", "logged"), default=ENERGY_MODE)
     parser.add_argument("--preview-only", action="store_true", help="Save the last selected frame as PNG only.")
     args = parser.parse_args()
     if (args.frames < 1 or args.dpi < 1 or args.fps <= 0
@@ -301,7 +288,7 @@ def main():
         parser.error("--output must end in .gif.")
     output.parent.mkdir(parents=True, exist_ok=True)
     font = configure_style(args.font)
-    protocol, rows, steps, time_ps, traces = load_run(folder, REFERENCE_SHIFT_V, args.energy)
+    protocol, rows, steps, time_ps, traces = load_run(folder, REFERENCE_SHIFT_V)
     end = int(steps[-1]) if args.end_step is None else args.end_step
     selected, scope = select_rows(steps, args.start_step, end, args.frames, args.step_interval)
     pair = protocol["pair"]

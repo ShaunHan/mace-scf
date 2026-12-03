@@ -185,7 +185,7 @@ def check_low_density_periodic_configs(
 
 
 def check_weighted_losses_have_labels(collections, train_schedule) -> None:
-    """A loss term with a weight needs labelled training frames. A label that no frame carries, such as a band gap
+    """A loss term with a weight needs labelled training frames. A label that no frame carries, such as band edges
     that the data were collected without, would give its term a zero loss without notice."""
     weighted = {name.removesuffix("_per_atom") for stage in train_schedule
                 for name, options in stage["loss"].items() if options["weight"] > 0.0}
