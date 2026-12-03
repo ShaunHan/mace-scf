@@ -23,7 +23,7 @@ device: cuda
 enable_cueq: true
 default_dtype: float64
 model: PotentialResponse
-hidden_irreps: 64x0e + 64x1o
+hidden_irreps: 512x0e + 512x1o
 MLP_irreps: 64x0e
 num_interactions: 2
 num_radial_basis: 8
@@ -45,8 +45,8 @@ ema: true
 ema_decay: 0.999
 clip_grad: 10.0
 eval_interval: 5
-patience: 4
-max_num_epochs: 500
+patience: 1000
+max_num_epochs: 300
 restart_latest: false
 save_cpu: true
 keep_checkpoints: true
@@ -57,9 +57,11 @@ checkpoints_dir: checkpoints
 log_dir: logs
 results_dir: results
 model_dir: models
-foundation_model: /fs/cephfs/data/qm_inorganics/mace_models/MACE-POLAR-1-M.model
+foundation_model: /fs/cephfs/data/qm_inorganics/mace_models/mace-mh-1.model
+foundation_head: oc20_usemppbe
 multiheads_finetuning: true
-pt_train_file: /fs/cephfs/data/qm_inorganics/shuang/electrocatalysis/CoMoFeNiCuNH/ml_training/data/replay/pt_train.xyz
+pt_train_file: /fs/cephfs/data/qm_inorganics/shuang/electrocatalysis/CoMoFeNiCuNH/ml_training/data/select_train.extxyz
+pt_valid_file: /fs/cephfs/data/qm_inorganics/shuang/electrocatalysis/CoMoFeNiCuNH/ml_training/data/select_valid.extxyz
 train_schedule:
   0:
     name: warmup
@@ -106,7 +108,7 @@ train_schedule:
   2:
     name: stage2
     start: 50
-    end: 199
+    end: 149
     lr: 0.001
     loss:
       energy_per_atom: 10000.0
@@ -126,9 +128,9 @@ train_schedule:
       replay: 10.0
   3:
     name: stage3
-    start: 200
-    end: 349
-    lr: 0.0001
+    start: 150
+    end: 199
+    lr: 0.00001
     loss:
       energy_per_atom: 10000.0
       forces: 1000.0
@@ -147,8 +149,8 @@ train_schedule:
       replay: 10.0
   4:
     name: stage4
-    start: 350
-    end: 499
+    start: 200
+    end: 299
     lr: 0.00001
     loss:
       energy_per_atom: 10000.0

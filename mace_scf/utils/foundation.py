@@ -27,7 +27,7 @@ def build_potential_response(args, model_config, train_loader, atomic_energies):
         if abs(float(foundation.r_max)-float(args.r_max)) > 1.e-8:
             raise ValueError('r_max must be the r_max of the foundation model')
         if len(getattr(foundation, 'heads', ['Default'])) != 1:
-            raise ValueError('Select one head of the foundation model first')
+            select_head(foundation, args.foundation_head)
         model_config.update(hidden_irreps=o3.Irreps(str(foundation.products[0].linear.irreps_out)),
                             num_interactions=len(foundation.interactions))
         # A foundation model of plain MACE (MACE-MP, MATPES, OMAT) keeps scalars alone in its last layer: the
@@ -67,6 +67,31 @@ def build_potential_response(args, model_config, train_loader, atomic_energies):
     if args.foundation_model and args.multiheads_finetuning:
         install_replay_head(model, foundation, args)
     return model
+
+
+def select_head(foundation, name):
+    """The head foundation_head of a foundation model with several heads (MACE-MH): its energy zeros, scale and
+    shift, and its part of the readouts, cut as in MACE's remove_pt_head."""
+    heads = list(foundation.heads)
+    if name not in heads:
+        raise ValueError(f'foundation_head must be one of {heads}')
+    count, index = len(heads), heads.index(name)
+    for layer, readout in enumerate(foundation.readouts):
+        if hasattr(readout, 'linear'):
+            selected = type(readout)(readout.linear.irreps_in, o3.Irreps('0e'))
+            selected.linear.weight.data = readout.linear.weight.data.reshape(-1, count)[:, index].clone()
+        else:
+            width = readout.linear_1.irreps_out.dim//count
+            selected = type(readout)(readout.linear_1.irreps_in, o3.Irreps(f'{width}x0e'),
+                                     readout.non_linearity.acts[0].f, o3.Irreps('0e'))
+            selected.linear_1.weight.data = readout.linear_1.weight.data.reshape(-1, count, width)[:, index].reshape(-1)
+            selected.linear_2.weight.data = readout.linear_2.weight.data.reshape(count, width, count)[index, :, index]/count**.5
+        foundation.readouts[layer] = selected
+    foundation.atomic_energies_fn.atomic_energies = foundation.atomic_energies_fn.atomic_energies[index:index+1].clone()
+    foundation.scale_shift.scale = foundation.scale_shift.scale[index:index+1].clone()
+    foundation.scale_shift.shift = foundation.scale_shift.shift[index:index+1].clone()
+    foundation.heads = [name]
+    logging.info(f'Head {name} of the foundation model selected, of {heads}')
 
 
 def adopt_foundation(model, foundation):
