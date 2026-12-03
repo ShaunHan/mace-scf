@@ -2,9 +2,7 @@ import inspect
 import logging
 from copy import deepcopy
 
-import ase.io
 import mace.modules
-import numpy as np
 import torch
 from e3nn import o3
 from graph_longrange.energy import GTOElectrostaticEnergy
@@ -329,10 +327,12 @@ def compatible_electrostatics(head):
 
 
 class Replay:
-    """Foundation energies and forces of the replay frames, one batch per training step of the replay head."""
+    """The frames of the replay head with their DFT energies and forces: one batch of the training frames per
+    training step, and the errors of the head on the validation frames."""
 
-    def __init__(self, graphs, batch_size, energy_weight, forces_weight, device):
-        self.loader = torch_geometric.dataloader.DataLoader(graphs, batch_size=batch_size, shuffle=True, drop_last=True)
+    def __init__(self, train, valid, batch_size, valid_batch_size, energy_weight, forces_weight, device):
+        self.loader = torch_geometric.dataloader.DataLoader(train, batch_size=batch_size, shuffle=True, drop_last=True)
+        self.valid_loader = torch_geometric.dataloader.DataLoader(valid, batch_size=valid_batch_size, shuffle=False)
         self.batches = iter(self.loader)
         self.loss_fn = WeightedLoss({'energy_per_atom': {'weight': energy_weight}, 'forces': {'weight': forces_weight}})
         self.device = device
@@ -347,50 +347,60 @@ class Replay:
         output = head(batch.to_dict(), training=True, compute_force=True)
         return self.loss_fn(ref=batch, pred=output)
 
+    def errors(self, head):
+        """RMSE of the energy per atom (meV) and of the forces (meV / A) on the validation frames."""
+        energies, forces = [], []
+        for batch in self.valid_loader:
+            batch = batch.to(self.device)
+            output = head(batch.to_dict(), training=False, compute_force=True)
+            size = batch.ptr[1:]-batch.ptr[:-1]
+            energies.append(((batch.energy-output['energy'].detach())/size).cpu())
+            forces.append((batch.forces-output['forces'].detach()).reshape(-1).cpu())
+        return [float(torch.cat(errors).square().mean().sqrt())*1e3 for errors in (energies, forces)]
+
 
 def replay_frames(args):
-    """The frames of the replay: the structures of the file pt_train_file, or those of one of MACE's replay sets,
-    named as in MACE (mp, matpes_pbe, matpes_r2scan, omat). MACE downloads a named set once to its cache and selects
-    num_samples_pt frames of it with filter_type_pt and subselect_pt, as in its own multihead finetuning.
+    """The training and validation frames of the replay head with their DFT energies and forces, read as in MACE's
+    multihead finetuning. From files: pt_train_file and pt_valid_file (without the second, the fraction
+    valid_fraction of the first), with the labels under the keys of the entry pt_head of heads (without it, MACE's
+    names REF_energy and REF_forces). Or one of MACE's replay sets, named as in MACE (mp, matpes_pbe, matpes_r2scan,
+    omat): MACE downloads it once to its cache and selects num_samples_pt frames of it with filter_type_pt and
+    subselect_pt.
     """
-    if args.pt_train_file not in ('mp', 'matpes_pbe', 'matpes_r2scan', 'omat'):
-        return ase.io.read(args.pt_train_file, index=':')
     from mace.tools.multihead_tools import HeadConfig, assemble_replay_data
-    head = HeadConfig(head_name='pt_head', key_specification=data.KeySpecification.from_defaults().update(
-        info_keys={'energy': 'energy', 'stress': 'stress'}, arrays_keys={'forces': 'forces'}))
-    assemble_replay_data(args.pt_train_file, args, head, args.name)
-    return ase.io.read(f'mp_finetuning-{args.name}.xyz', index=':')
+    from mace.tools.scripts_utils import get_dataset_from_xyz
+    keys = data.KeySpecification.from_defaults()
+    if args.pt_train_file in ('mp', 'matpes_pbe', 'matpes_r2scan', 'omat'):
+        keys.update(info_keys={'energy': 'energy', 'stress': 'stress'}, arrays_keys={'forces': 'forces'})
+        collections = assemble_replay_data(args.pt_train_file, args,
+                                           HeadConfig(head_name='pt_head', key_specification=keys), args.name)
+    else:
+        keys.update(info_keys={'total_charge': 'charge', 'total_spin': 'spin', 'external_field': 'external_field',
+                               **args.pt_head.get('info_keys', {})}, arrays_keys=args.pt_head.get('arrays_keys', {}))
+        collections, _ = get_dataset_from_xyz(
+            work_dir=args.work_dir, train_path=args.pt_train_file, valid_path=args.pt_valid_file,
+            valid_fraction=args.valid_fraction, config_type_weights=None, test_path=None, seed=args.seed,
+            key_specification=keys)
+    return collections.train, collections.valid
 
 
 def install_replay_head(model, foundation, args):
-    """The foundation as a second head on the shared backbone: MACE-POLAR, or a foundation model of plain MACE.
+    """The foundation as a second head on the shared backbone, as in MACE's multihead finetuning: MACE-POLAR, or a
+    foundation model of plain MACE.
 
-    Its labels are its own energies and forces on the frames of the replay (replay_frames), computed once before
-    training, so the replay keeps the foundation where the MACE-VOLT data says nothing. The frames need no labels.
+    It trains on the DFT energies and forces of its replay frames (replay_frames), one batch of them per training
+    step, so the backbone keeps what the foundation learned where the MACE-VOLT data says nothing. Its errors on
+    its validation frames are logged at the start and with every validation.
     """
     if foundation is None:
         raise ValueError('multiheads_finetuning needs a foundation_model')
     head = deepcopy(foundation).to(args.device)
     if hasattr(head, 'field_dependent_charges_maps'):
         compatible_electrostatics(head)
-    keys = data.KeySpecification(info_keys={'total_charge': 'charge', 'total_spin': 'spin',
-                                            'external_field': 'external_field'}, arrays_keys={})
     table = AtomicNumberTable(head.atomic_numbers.tolist())
-    graphs = [torch_geometric.data.Data.from_dict(dict(data.AtomicData.from_config(
-        data.config_from_atoms(atoms, key_specification=keys), z_table=table, cutoff=float(head.r_max),
-        heads=head.heads).to_dict(), num_nodes=len(atoms))) for atoms in replay_frames(args)]
-    if args.num_samples_pt and len(graphs) > args.num_samples_pt:
-        chosen = np.random.default_rng(args.seed).choice(len(graphs), args.num_samples_pt, replace=False)
-        graphs = [graphs[i] for i in chosen]
-    head.eval()
-    for graph in graphs:
-        batch = torch_geometric.Batch.from_data_list([graph]).to(args.device)
-        output = head(batch.to_dict(), training=False, compute_force=True)
-        graph.energy = output['energy'].detach().cpu().reshape(-1)[0]
-        graph.forces = output['forces'].detach().cpu()
-        graph.energy_weight = torch.tensor(1., dtype=graph.forces.dtype)
-        graph.forces_weight = torch.tensor(1., dtype=graph.forces.dtype)
-    head.train()
+    train, valid = ([torch_geometric.data.Data.from_dict(dict(data.AtomicData.from_config(
+        config, z_table=table, cutoff=float(head.r_max), heads=head.heads).to_dict(),
+        num_nodes=len(config.atomic_numbers))) for config in configs] for configs in replay_frames(args))
     for name in ('node_embedding', 'radial_embedding', 'spherical_harmonics'):
         setattr(head, name, getattr(model, name))
     if model.layout == 'ir_mul':
@@ -399,5 +409,9 @@ def install_replay_head(model, foundation, args):
     else:
         head.interactions, head.products = model.interactions, model.products
     model.replay_head = head.to(args.device)
-    model.replay = Replay(graphs, args.batch_size, args.energy_weight, args.forces_weight, args.device)
-    logging.info(f'Replay head on the shared backbone, {len(graphs)} replay frames')
+    model.replay = Replay(train, valid, args.batch_size, args.valid_batch_size, args.energy_weight,
+                          args.forces_weight, args.device)
+    energy, forces = model.replay.errors(model.replay_head)
+    logging.info(f'Replay head on the shared backbone, {len(train)} training and {len(valid)} validation frames with '
+                 f'DFT labels; on the validation frames the foundation has energy per atom {energy:.1f} meV and '
+                 f'forces {forces:.1f} meV / A')

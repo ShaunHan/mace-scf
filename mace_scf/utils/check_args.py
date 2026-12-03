@@ -48,6 +48,8 @@ def check_config_conflicts(args: argparse.Namespace):
 
 def check_and_fix_heads(args: argparse.Namespace):
     args.heads = ast.literal_eval(args.heads)
+    # the label keys of the replay files of a multihead finetuning: the entry pt_head of heads, as in MACE
+    args.pt_head = args.heads.pop('pt_head', {})
     assert type(args.heads) == dict and len(args.heads) == 1, print(args.heads)
     
     # assert people are only using the info_keys and arrays_keys syntax

@@ -18,6 +18,11 @@ heads:
       counter_charge_width: counter_charge_width
       counter_charge_fraction: counter_charge_zfrac
       dipole_correction_fraction: dipole_correction_zfrac
+  pt_head:
+    arrays_keys:
+      forces: dft_forces
+    info_keys:
+      energy: dft_free_energy
 seed: 7777
 device: cuda
 enable_cueq: true

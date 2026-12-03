@@ -12,6 +12,11 @@ heads:
       fourier_potential: vasp_phi_fftn_shifted
       fourier_proto_potential: vasp_proto_phi_fftn_shifted
       total_charge: total_charge
+  pt_head:
+    arrays_keys:
+      forces: dft_forces
+    info_keys:
+      energy: dft_free_energy
 seed: 7777
 device: cuda
 enable_cueq: true

@@ -217,6 +217,16 @@ def train(
                     epoch,
                     loss_fn,
                 )
+                if getattr(model, "replay", None) is not None:
+                    # the replay head of a multihead finetuning on its own validation frames, as in MACE
+                    if ema is not None:
+                        with ema.average_parameters():
+                            error_e, error_f = model.replay.errors(model.replay_head)
+                    else:
+                        error_e, error_f = model.replay.errors(model.replay_head)
+                    logging.info(
+                        f"Epoch {epoch}: head: pt_head, RMSE_E_per_atom={error_e:8.2f} meV, RMSE_F={error_f:8.2f} meV / A"
+                    )
 
                 if log_wandb:
                     import wandb

@@ -18,6 +18,11 @@ heads:
       counter_charge_width: counter_charge_width
       counter_charge_fraction: counter_charge_zfrac
       dipole_correction_fraction: dipole_correction_zfrac
+  pt_head:
+    arrays_keys:
+      forces: dft_forces
+    info_keys:
+      energy: dft_free_energy
 seed: 7777
 device: cuda
 enable_cueq: true
@@ -60,7 +65,8 @@ model_dir: models
 foundation_model: /fs/cephfs/data/qm_inorganics/mace_models/mace-mh-1.model
 foundation_head: oc20_usemppbe
 multiheads_finetuning: true
-pt_train_file: /fs/cephfs/data/qm_inorganics/shuang/electrocatalysis/CoMoFeNiCuNH/ml_training/data/selected_configs.extxyz
+pt_train_file: /fs/cephfs/data/qm_inorganics/shuang/electrocatalysis/CoMoFeNiCuNH/ml_training/data/replay/pt_train.xyz
+pt_valid_file: /fs/cephfs/data/qm_inorganics/shuang/electrocatalysis/CoMoFeNiCuNH/ml_training/data/replay/pt_valid.xyz
 train_schedule:
   0:
     name: warmup
