@@ -65,8 +65,8 @@ model_dir: models
 foundation_model: /fs/cephfs/data/qm_inorganics/mace_models/mace-mh-1.model
 foundation_head: oc20_usemppbe
 multiheads_finetuning: true
-pt_train_file: /fs/cephfs/data/qm_inorganics/shuang/electrocatalysis/CoMoFeNiCuNH/ml_training/data/oc20_20M_pt_train.extxyz
-pt_valid_file: /fs/cephfs/data/qm_inorganics/shuang/electrocatalysis/CoMoFeNiCuNH/ml_training/data/oc20_20M_pt_valid.extxyz
+pt_train_file: /fs/cephfs/data/qm_inorganics/shuang/electrocatalysis/CoMoFeNiCuNH/ml_training/data/oc20_20M_CoMoFeNiCuNH_pt_train.extxyz
+pt_valid_file: /fs/cephfs/data/qm_inorganics/shuang/electrocatalysis/CoMoFeNiCuNH/ml_training/data/oc20_20M_CoMoFeNiCuNH_pt_valid.extxyz
 train_schedule:
   0:
     name: warmup
