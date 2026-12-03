@@ -105,6 +105,10 @@ train_schedule:
     start: 50
     end: 149
     lr: 0.001
+    embedding_lr: 0.0001
+    interactions_decay_lr: 0.0001
+    interactions_no_decay_lr: 0.0001
+    products_lr: 0.0001
     loss:
       energy_per_atom: 10000.0
       forces: 1000.0

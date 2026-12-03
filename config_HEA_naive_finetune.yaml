@@ -58,7 +58,7 @@ log_dir: logs
 results_dir: results
 model_dir: models
 foundation_model: /fs/cephfs/data/qm_inorganics/mace_models/mace-mh-1.model
-foundation_head: oc20_usemppbe
+foundation_head: omat_pbe
 multiheads_finetuning: false
 train_schedule:
   0:
@@ -106,6 +106,10 @@ train_schedule:
     start: 50
     end: 149
     lr: 0.001
+    embedding_lr: 0.0001
+    interactions_decay_lr: 0.0001
+    interactions_no_decay_lr: 0.0001
+    products_lr: 0.0001
     loss:
       energy_per_atom: 10000.0
       forces: 1000.0
