@@ -1381,9 +1381,11 @@ def initialize_potential_response(model, args, train_loader, device):
     Fermi level and vacuum potential labels and train with the model: in the SiOx set the fit to the Fermi levels
     gives O 74 and Si 222 V A^3, against 76 and 236 from its proto potentials.
 
-    The Fermi level labels start the model only where a stage trains the Fermi level. Without a Fermi level loss the
-    middles of the band edge labels stand for them where a stage trains the band edges (the Fermi level of a metal,
-    and of DFT in a neutral cell with a band gap), and with neither the Fermi level offset is zero.
+    A label starts the model only where a stage trains it. Without a Fermi level loss the middles of the band edge
+    labels stand for the Fermi level labels where a stage trains the band edges (the Fermi level of a metal, and of
+    DFT in a neutral cell with a band gap), and with neither the Fermi level offset is zero. Without their loss the
+    vacuum potential labels are left out of the fit, and the band edge count is the default unless the stages train
+    both the band edges and the density of states.
     """
     dataset = train_loader.dataset
     key = next(iter(args.heads.values()))['info_keys'].get('fourier_proto_potential')
@@ -1418,6 +1420,8 @@ def initialize_potential_response(model, args, train_loader, device):
         logging.info('No stage trains the Fermi level, so its labels do not start the model: '
                      + (f'the middles of {len(fermi)} band edge labels stand for them' if fermi
                         else 'the Fermi level offset is 0 V' if computed else 'the Fermi level offset is kept as set'))
+    if 'vacuum_potential' not in trained:
+        vacuum = []
     with torch.no_grad():
         if frames:
             integrals, rows = fit_neutral_atoms(frames)
@@ -1448,7 +1452,8 @@ def initialize_potential_response(model, args, train_loader, device):
                          f'potential labels, {[round(float(x), 2) for x in solution[1:]]} V A^3, Fermi level offset '
                          f'{float(model.fermi_level_offset):.4f} V; they train with the model')
     if model.band_edge_density is None:
-        frames = band_edge_readings(train_loader.dataset, model.response.dos_width)
+        both = {'band_edges', 'dos'} <= trained
+        frames = band_edge_readings(train_loader.dataset, model.response.dos_width) if both else []
         if frames:
             def reading(density):
                 """The band gap errors of DFT's own states read at the count density x volume of every frame."""
@@ -1465,8 +1470,9 @@ def initialize_potential_response(model, args, train_loader, device):
                          f'density of states is exact')
         else:
             model.band_edge_density = BAND_EDGE_DENSITY
-            logging.info(f"Band edge count {model.band_edge_density:.2e} electrons per A^3, the default: no gapped "
-                         f"training frame has a density of states label that holds both its band edges")
+            logging.info(f"Band edge count {model.band_edge_density:.2e} electrons per A^3, the default: "
+                         + ("no gapped training frame has a density of states label that holds both its band edges"
+                            if both else "no stage trains both the band edges and the density of states"))
     scalar, vector, count = (torch.zeros_like(model.response.scalar_unit),
                              torch.zeros_like(model.response.vector_unit), 0.)
     for i, batch in enumerate(train_loader):
