@@ -332,6 +332,9 @@ def take_step(
     batch = batch.to(device)
     optimizer.zero_grad(set_to_none=True)
     batch_dict = batch.to_dict()
+    if not {"fermi_level", "fermi_level_per_atom"} & set(loss_fn.loss_fns):
+        # A stage that does not train the Fermi level keeps its labels from the model (PotentialResponse.forward).
+        batch_dict["fermi_level_weight"] = torch.zeros_like(batch_dict["fermi_level_weight"])
 
     # do not set ema when training
     for attempt in range(2):
@@ -560,8 +563,10 @@ def evaluate(
             )
             delta_total_charge_list.append(batch.total_charge - total_charge)
         if output.get("fermi_level") is not None and batch.fermi_level is not None:
-            fermi_level_computed = True
-            delta_fermi_level_list.append(batch.fermi_level - output["fermi_level"])
+            # a frame without a Fermi level label holds 0 with weight 0
+            labelled = batch.fermi_level_weight > 0.0
+            fermi_level_computed = fermi_level_computed or bool(labelled.any())
+            delta_fermi_level_list.append((batch.fermi_level - output["fermi_level"])[labelled])
         if output.get("dipole") is not None and batch.dipole is not None:
             dipole_components_to_include = batch.dipole_weight.view(-1, 3) > 0.0
             if torch.any(dipole_components_to_include):

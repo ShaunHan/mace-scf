@@ -1139,7 +1139,8 @@ class PotentialResponse(ScaleShiftMACE):
                 # alone, and the Fermi level of the model, which its own label trains, enters neither. Read from
                 # the Fermi level of the model, a band label and a Fermi level off its label are traded against
                 # each other: a level that has slipped into a band reads a gap near zero, and the band edge loss
-                # would move the bands instead of the level.
+                # would move the bands instead of the level. A training step of a stage without a Fermi level loss
+                # keeps the Fermi level labels from the model (take_step): every frame is then one without.
                 known = torch.zeros_like(fermi_level, dtype=torch.bool)
                 apart = torch.zeros_like(fermi_level)
                 if data.get('fermi_level') is not None and data.get('fermi_level_weight') is not None:
@@ -1149,10 +1150,12 @@ class PotentialResponse(ScaleShiftMACE):
                 placed = aligned+apart[:, None]*space.present
             if labelled:
                 # the two band edges, for the band edge loss: the valence band maximum and the conduction band
-                # minimum of the model on the energy scale of the labels, read from the Fermi level of the label
+                # minimum of the model on the energy scale of the labels, read from the Fermi level of the label.
+                # In a frame without one they are the band edges that the model predicts, and the band edge labels
+                # train its Fermi level with the states: no other label places the bands of that frame.
                 lower, upper = self.response.band_edges(response[2], placed, opening, space.present,
                                                         count, splitting)
-                level = (fermi_level-apart).detach()
+                level = torch.where(known, (fermi_level-apart).detach(), fermi_level)
                 output['band_edges_at_label'] = torch.stack((level-lower, level+upper), -1)
             if spectrum:
                 # The density of states label is the total density of states of the cell, the eigenvalues of DFT
@@ -1160,9 +1163,11 @@ class PotentialResponse(ScaleShiftMACE):
                 # label are compared by the number of states per atom between the Fermi level and E, electrons
                 # above it and holes below it (negative): the charge per atom the cell would take up if its Fermi
                 # level moved to E with its potentials held. The states of DFT are smoothed like those of the
-                # model (label_electrons). A cell without a Fermi level label has no origin for its label and no
-                # density of states loss. Which atom holds which state no label says: the states of the cell are
-                # compared, and the electrostatic labels and the Fermi level place them on the atoms.
+                # model (label_electrons). A cell without a Fermi level label has no origin for its label: in
+                # training the states of the model are then counted from the Fermi level of the model, as those of
+                # DFT are from the Fermi level of DFT, and in validation the cell has no density of states error.
+                # Which atom holds which state no label says: the states of the cell are compared, and the
+                # electrostatic labels and the Fermi level place them on the atoms.
                 w = self.response.dos_width
                 steps = len(self.response.dos_centers)//2
                 grid = torch.arange(-steps, steps+1, device=level.device, dtype=level.dtype)*w
@@ -1170,7 +1175,8 @@ class PotentialResponse(ScaleShiftMACE):
                 taken = self.response.electrons(response[2], placed, opening, background, steps, splitting)
                 electrons, held = label_electrons(data, grid, w)
                 output.update(dos_electrons=(taken*space.present[..., None]).sum(1)/atoms,
-                              dos_electrons_dft=electrons.to(level)/atoms, dos_electrons_mask=held & known[:, None])
+                              dos_electrons_dft=electrons.to(level)/atoms,
+                              dos_electrons_mask=held if training else held & known[:, None])
         if dos:
             # The density of states of every atom, as the electrons it takes up when the Fermi level moves by the
             # energies at the potential of the ground state, over the energy range of its states, and of the cell.
@@ -1374,6 +1380,10 @@ def initialize_potential_response(model, args, train_loader, device):
     counter charge overlaps, which frames with counter charges need. Without them the integrals are fitted to the
     Fermi level and vacuum potential labels and train with the model: in the SiOx set the fit to the Fermi levels
     gives O 74 and Si 222 V A^3, against 76 and 236 from its proto potentials.
+
+    The Fermi level labels start the model only where a stage trains the Fermi level. Without a Fermi level loss the
+    middles of the band edge labels stand for them where a stage trains the band edges (the Fermi level of a metal,
+    and of DFT in a neutral cell with a band gap), and with neither the Fermi level offset is zero.
     """
     dataset = train_loader.dataset
     key = next(iter(args.heads.values()))['info_keys'].get('fourier_proto_potential')
@@ -1388,15 +1398,26 @@ def initialize_potential_response(model, args, train_loader, device):
         raise ValueError('Frames with a counter charge need the neutral atoms of every element: give the proto '
                          'potentials of the training frames as fourier_proto_potential in info_keys')
     # The Fermi level and vacuum potential labels with the number densities of the elements of their cells.
-    fermi, vacuum = [], []
+    fermi, vacuum, middles = [], [], []
     for data in dataset:
         density = (data.node_attrs.sum(0).double()/abs(float(torch.linalg.det(data.cell.reshape(3, 3).double())))).tolist()
         if float(data.fermi_level_weight) > 0.:
             fermi.append((density, float(data.fermi_level)))
         if float(data.vacuum_potential_weight) > 0.:
             vacuum.append((density, float(data.vacuum_potential)))
-    # An offset set by hand is kept; the computed one is the mean Fermi level label.
-    computed = bool(fermi) and abs(float(model.fermi_level_offset)-np.mean([label for _, label in fermi])) < 1.e-6
+        if float(data.band_edges_weight) > 0.:
+            middles.append((density, float(data.band_edges.mean())))
+    # An offset set by hand is kept; the computed one is the mean Fermi level label, zero without one.
+    offset = float(model.fermi_level_offset)
+    computed = abs(offset-np.mean([label for _, label in fermi])) < 1.e-6 if fermi else offset == 0.
+    trained = {name.removesuffix('_per_atom') for stage in args.train_schedule for name in stage['loss']}
+    if 'fermi_level' not in trained:
+        fermi = middles if 'band_edges' in trained else []
+        if computed and not fermi:
+            model.fermi_level_offset.zero_()
+        logging.info('No stage trains the Fermi level, so its labels do not start the model: '
+                     + (f'the middles of {len(fermi)} band edge labels stand for them' if fermi
+                        else 'the Fermi level offset is 0 V' if computed else 'the Fermi level offset is kept as set'))
     with torch.no_grad():
         if frames:
             integrals, rows = fit_neutral_atoms(frames)
@@ -1404,7 +1425,7 @@ def initialize_potential_response(model, args, train_loader, device):
                 model.vacuum_reference_integrals[i] = -integrals.get(z, 0.)
                 if z in rows:
                     model.neutral_atom_form_factors[i] = torch.as_tensor(rows[z])
-            if computed:
+            if computed and fermi:
                 # The offset is the mean label less the mean vacuum reference of its cells.
                 reference = float(np.mean([np.dot(density, model.vacuum_reference_integrals.tolist())
                                            for density, _ in fermi]))
@@ -1523,14 +1544,14 @@ class FourierMagnetizationDensityError(FourierError):
 
 
 def fourier_smearing_widths(loss_fn):
-    """The smearing widths (A) of the Fourier losses of loss_fn by field, as the config sets them.
-
-    Validation reports the error of each field at these widths. A field without a loss is not reported.
-    """
+    """The smearing widths (A) at which validation reports each Fourier field: those of its loss in loss_fn, as the
+    config sets them. A density or a potential that loss_fn does not train is reported raw (0 A), a magnetization
+    density, point moments on the atoms in the model, at the default width of its loss."""
     losses = getattr(loss_fn, 'loss_fns', {})
-    return {key: list(losses[key].smearing_widths)
-            for key in ('fourier_density', 'fourier_potential', 'fourier_magnetization_density')
-            if isinstance(losses.get(key), FourierError)}
+    return {key: list(losses[key].smearing_widths) if isinstance(losses.get(key), FourierError) else untrained
+            for key, untrained in (('fourier_density', [0.]), ('fourier_potential', [0.]),
+                                   ('fourier_magnetization_density',
+                                    FourierMagnetizationDensityError().smearing_widths))}
 
 
 def weighted_mean_squared_error_vacuum_potential(ref, pred):
@@ -1590,8 +1611,10 @@ def replay_loss(ref, pred):
 
 # The targets of the FullRMSE epoch line and error table (error_table), in their order: the name in the epoch line,
 # the column of the table, the unit, the digits of the epoch line, the metric of evaluate, shown in thousandths of
-# its unit (a Fourier field by its loss: its metrics at the smearing widths of the loss), and the loss terms of
-# which one shows the target. Energy and forces are always shown.
+# its unit (a Fourier field at the smearing widths of fourier_smearing_widths), and the loss terms that train it.
+# Energy and forces are always shown; every other target wherever the evaluated frames have its label, trained or
+# not, and wherever the stage trains it (nan without labels). The total charge, which every frame gives the model,
+# has an error in every frame and is shown only where a loss trains it.
 FULL_RMSE = (
     ('E_per_atom', 'E / meV / atom', 'meV', 1, 'rmse_e_per_atom', ()),
     ('F', 'F / meV / A', 'meV / A', 1, 'rmse_f', ()),
@@ -1619,18 +1642,16 @@ FULL_RMSE = (
 )
 
 
-def full_rmse_targets(loss_fn):
-    """The targets of FULL_RMSE that the loss of a stage trains: (name, column, unit, digits, metrics)."""
+def full_rmse_targets(loss_fn, *metrics):
+    """The targets of FULL_RMSE that the loss of a stage trains or that one of the metrics of evaluate holds:
+    (name, column, unit, digits, metrics)."""
     terms, widths, shown = set(getattr(loss_fn, 'loss_fns', {})), fourier_smearing_widths(loss_fn), []
     for name, column, unit, digits, metric, needs in FULL_RMSE:
-        if needs and not terms & set(needs):
-            continue
-        if metric in widths:
-            label = '/'.join(f'{w:g}' for w in widths[metric])
-            shown.append((f'{name}({label} A)', column.format(label), unit, digits,
-                          [f'rmse_{metric}_{w:g}A' for w in widths[metric]]))
-        elif '{}' not in column:
-            shown.append((name, column, unit, digits, [metric]))
+        label = '/'.join(f'{w:g}' for w in widths.get(metric, ()))
+        keys = [f'rmse_{metric}_{w:g}A' for w in widths[metric]] if metric in widths else [metric]
+        held = metric != 'rmse_total_charge' and any(isinstance(m.get(key), float) for m in metrics for key in keys)
+        if not needs or terms & set(needs) or held:
+            shown.append((f'{name}({label} A)' if label else name, column.format(label), unit, digits, keys))
     return shown
 
 
@@ -1643,7 +1664,7 @@ def thousandths(metrics, key, digits):
 def full_rmse_lines(valid_loss, metrics, epoch, loss_fn):
     """The FullRMSE epoch line, then for the debug log the frames of the largest errors: (logging level, text)."""
     values = ', '.join(f'RMSE_{name}={"/".join(thousandths(metrics, key, digits) for key in keys)} {unit}'
-                       for name, _, unit, digits, keys in full_rmse_targets(loss_fn))
+                       for name, _, unit, digits, keys in full_rmse_targets(loss_fn, metrics))
     lines = [(logging.INFO, f'Epoch {epoch}: loss={valid_loss:.4f}, {values}')]
     # A few frames can hold most of a squared error. Each is named by its energy label and composition.
     for name, key in (('the energy per atom', 'largest_energy'), ('the Fermi level', 'largest_fermi_level'),
@@ -1654,20 +1675,20 @@ def full_rmse_lines(valid_loss, metrics, epoch, loss_fn):
     return lines
 
 
-def full_rmse_columns(loss_fn):
+def full_rmse_columns(targets):
     """The columns of the FullRMSE error table: the config type, the targets and the relative error of the forces."""
     columns = ['config_type']
-    for name, column, *_ in full_rmse_targets(loss_fn):
+    for name, column, *_ in targets:
         columns.append('RMSE '+column)
         if name == 'F':
             columns.append('relative F RMSE %')
     return columns
 
 
-def full_rmse_row(config_type, metrics, loss_fn):
+def full_rmse_row(config_type, metrics, targets):
     """A row of the FullRMSE error table, in thousandths of the units."""
     row = [config_type]
-    for name, _, _, _, keys in full_rmse_targets(loss_fn):
+    for name, _, _, _, keys in targets:
         row.append('/'.join(thousandths(metrics, key, 2) for key in keys))
         if name == 'F':
             relative = metrics.get('rel_rmse_f')

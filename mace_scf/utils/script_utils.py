@@ -18,7 +18,7 @@ from mace.tools.tables_utils import custom_key  as mace_table_custom_key
 from mace import data
 from ..data import ExtAtomicData
 from .train import evaluate
-from mace_scf.electrostatics.potential_response import full_rmse_columns, full_rmse_row
+from mace_scf.electrostatics.potential_response import full_rmse_columns, full_rmse_row, full_rmse_targets
 
 
 
@@ -116,9 +116,9 @@ def create_error_table(
             "RMSE ESP / mV",
             "relative ESP RMSE %",
         ]
-    elif table_type == "FullRMSE":
-        table.field_names = full_rmse_columns(loss_fn)
     # add new tables here...
+    # FullRMSE: the columns follow once every data set is evaluated
+    evaluated = []
 
     for name in sorted(all_data_loaders, key=mace_table_custom_key):
         data_loader = all_data_loaders[name]
@@ -248,7 +248,13 @@ def create_error_table(
                 ]
             )
         elif table_type == "FullRMSE":
-            table.add_row(full_rmse_row(name, raw, loss_fn))
+            evaluated.append((name, raw))
         # add new tables here...
 
+    if table_type == "FullRMSE":
+        # every target that the stage trains or that one of the data sets has labels for
+        targets = full_rmse_targets(loss_fn, *[raw for _, raw in evaluated])
+        table.field_names = full_rmse_columns(targets)
+        for name, raw in evaluated:
+            table.add_row(full_rmse_row(name, raw, targets))
     return table
