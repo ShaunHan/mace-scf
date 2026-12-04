@@ -93,7 +93,7 @@ train_schedule:
     end: 249
     lr: 0.001
     loss:
-      energy_per_atom: 1000.0
+      energy_per_atom: 10000.0
       forces: 500.0
       fourier_density:
         weight: 100.0
@@ -110,7 +110,7 @@ train_schedule:
     end: 300
     lr: 0.0005
     loss:
-      energy_per_atom: 1000.0
+      energy_per_atom: 10000.0
       forces: 500.0
       fourier_density:
         weight: 100.0
