@@ -6,7 +6,7 @@ import numpy as np
 from ase import units
 from ase.parallel import DummyMPI
 
-from mace_scf.calculators.potential_response import SHE_ABSOLUTE_V
+from mace_scf.calculators.volt import SHE_ABSOLUTE_V
 
 
 class NVTPhiMixin:
@@ -106,7 +106,7 @@ class NVTPhiMixin:
         results = self.atoms.calc.results
         if key not in results:
             raise RuntimeError(f"NVTPhi needs the calculator result {key!r}: use "
-                               "MACEPotentialResponse(..., constant_potential=True)")
+                               "MACEVoltCalculator(..., constant_potential=True)")
         value = float(np.asarray(results[key]).reshape(-1)[0])
         if not np.isfinite(value):
             raise FloatingPointError(f"Nonfinite {key}")

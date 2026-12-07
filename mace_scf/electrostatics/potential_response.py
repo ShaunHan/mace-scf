@@ -369,6 +369,26 @@ class AtomicResponse(nn.Module):
         plus its band offset."""
         return band_offset-bias
 
+    def open_shell(self, origin, opening, splitting=None):
+        """How far the bands of every atom are connected to its neutral level, from 0 to 1.
+
+        The band opening of an atom is the gap of its bands, from -opening/2 to opening/2 on its energy grid. An atom
+        whose neutral level lies in one of its bands, or whose two halves overlap, has an open shell (1): its bands
+        have states at its neutral level, as in a metal, at a radical or at an ion. An atom whose neutral level lies
+        inside its gap has a closed shell: of a packet of states of the smearing width w at the band edge a distance
+        d away, the tail exp(-(d/w)^2) reaches its neutral level, and the atom is connected to its lower or to its
+        upper band, 1 - (1 - lower tail)(1 - upper tail), which is 0 deep in the gap. With a spin splitting it is
+        connected through the states of either spin. At a band edge it is 1 with no slope, so its derivative is
+        continuous.
+        """
+        def closed(neutral):
+            lower = (neutral+.5*opening).clamp_min(0.)/self.dos_width
+            upper = (.5*opening-neutral).clamp_min(0.)/self.dos_width
+            return torch.expm1(-lower*lower)*torch.expm1(-upper*upper)
+        if splitting is None:
+            return 1.-closed(origin)
+        return 1.-closed(origin-.5*splitting)*closed(origin+.5*splitting)
+
     def places(self, level, opening):
         """The level of every atom from each of its energies (..., atoms, energies): the energies of the grid, the
         lower half lower and the upper half higher by half the band opening of the atom."""
@@ -972,7 +992,7 @@ class PotentialResponse(ScaleShiftMACE):
                                  for feats, slices in zip(node_feats_list, self.feature_slices)])
         return node_energy, torch.cat(scalars, -1), torch.cat(vectors, -2)
 
-    def minimum(self, response, space, charge):
+    def minimum(self, response, space, charge, rest=None):
         """The exact minimum of the responses at total charge charge.
 
         Newton's method on the concave dual D(p, mu) = -p.Kp/2 - mu Q - sum_i A_i(b_i + v_i - (Kp)_i - mu),
@@ -981,6 +1001,14 @@ class PotentialResponse(ScaleShiftMACE):
         solve converges for every response. One differentiable solve at the converged levels gives the exact
         derivatives. The moments of order l >= 1, linear in their fields, are eliminated first (screen_moments).
         Returns the state, the local energy and the levels b_i + v_i - (Kp)_i - mu of the atoms.
+
+        With rest, the levels of the atoms in the neutral cell, every closed shell keeps the electrons it holds
+        there (forward): the bands of an atom respond by its open shell (AtomicResponse.open_shell) and hold the
+        rest of their charge at its value in the neutral cell, those of an atom whose neutral level lies inside
+        its band gap all of it; its background, the states in its gap, responds as before. The integral of the
+        held charge continues from the neutral cell as a straight line. This is the minimum of the energy of the
+        model under the constraint: in the neutral cell it is that of the model, and a band takes charge only on
+        an atom that has its states at its neutral level, at every voltage.
         """
         bias, dd_dE, coefficients, d0, amplitudes, band_offset, opening, splitting, background = response
         mask, size, count = space.present, space.size, space.num_moments
@@ -994,17 +1022,26 @@ class PotentialResponse(ScaleShiftMACE):
         base = (bias+drive_q)*mask
         # delta is the level of an atom from its neutral level; on its energy grid it is at delta + origin.
         origin = self.response.origin(bias, band_offset)*mask
+        kept = kept_integral = torch.zeros_like(origin)
+        if rest is not None:
+            shell, empty = self.response.open_shell(origin, opening, splitting), torch.zeros_like(background)
+            kept = (1.-shell)*self.response.charge(coefficients, rest+origin, opening, empty, origin=origin,
+                                                   splitting=splitting)[0]
+            kept_integral = (1.-shell)*self.response.energy(coefficients, rest+origin, origin, opening, empty,
+                                                            splitting)-kept*rest
+            coefficients = coefficients*shell[..., None]
 
         def dual(p, mu, kp):
             delta = (base-kp-mu[:, None])*mask
             held = self.response.energy(coefficients, delta+origin, origin, opening, background, splitting)
-            return -.5*(p*kp).sum(-1)-mu*charge-(held*mask).sum(-1)
+            return -.5*(p*kp).sum(-1)-mu*charge-((held+kept*delta)*mask).sum(-1)
 
         def linearized(delta):
             """The charges and the Fermi level of the responses linearized at the levels delta, and the charges of
             the responses themselves there."""
             dq, n = self.response.charge(coefficients, delta+origin, opening, background, origin=origin,
                                          splitting=splitting)
+            dq = dq+kept
             return *solve_charges(effective, drive_q, (dq-n*delta)*mask, n*mask, bias, charge, mask), dq*mask
         with torch.no_grad():
             # From the responses linearized at the Fermi level.
@@ -1043,13 +1080,14 @@ class PotentialResponse(ScaleShiftMACE):
         moments = charges if screening is None else torch.cat((charges, screened_moments(charges, d0, screening)), -1)
         field = applied+drive-(kernel@moments[..., None]).squeeze(-1)
         held = self.response.energy(coefficients, level+origin, origin, opening, background, splitting)
+        held = held+kept_integral+kept*level
         energy = ((charges*level-held-bias*charges).sum(-1)
                   + .5*((moments[:, size:]-d0)*field[:, size:]).sum(-1)-(moments*applied).sum(-1))
         state = torch.cat((moments.reshape(len(mask), count, size).transpose(1, 2), amplitudes), -1)
         return state, energy, level
 
     def forward(self, data, training=False, compute_force=True, compute_virials=False, compute_stress=False,
-                band_edges=False, dos=False, **kwargs):
+                band_edges=False, dos=False, closed_shells=False, **kwargs):
         if compute_virials or compute_stress:
             raise NotImplementedError('PotentialResponse computes no stress')
         if data['positions'].is_cuda and torch.backends.cuda.preferred_linalg_library().name != 'Cusolver':
@@ -1065,7 +1103,17 @@ class PotentialResponse(ScaleShiftMACE):
             space = FourierSpace(self, data, positions)
             response = self.response(*self.response.features(space.pack(scalars), space.pack(vectors)), space.attrs,
                                      space.present)
-            state, response_energy, level = self.minimum(response, space, charge.to(space.volume))
+            rest = None
+            if closed_shells and bool(((charge != 0) | (counter != 0)).any()):
+                # Closed shells, for molecular dynamics at a charge or a potential. The model is first solved in
+                # the neutral cell, the same atoms with no charge on the cell and none on the sheet, where it is
+                # the model as trained. The charge of the cell then enters the bands of the open shells alone
+                # (minimum): an atom whose neutral level lies inside its band gap keeps the electrons it holds
+                # in the neutral cell, at every voltage. The energy is that of this constrained state and the
+                # forces and the Fermi level are its derivatives.
+                neutral = FourierSpace(self, {**data, 'counter_charge': torch.zeros_like(counter)}, positions)
+                rest = self.minimum(response, neutral, torch.zeros_like(charge).to(space.volume))[2]
+            state, response_energy, level = self.minimum(response, space, charge.to(space.volume), rest)
             electrostatic, observed = self.observe(space, state, positions, charge)
             energy = scatter_sum(node_energy, data['batch'], dim=0, dim_size=len(space.counts))
             energy = energy+electrostatic+response_energy

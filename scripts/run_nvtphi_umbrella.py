@@ -5,6 +5,7 @@ import json
 import multiprocessing as mp
 import os
 import traceback
+from collections import deque
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -37,19 +38,29 @@ FIXED_DEPTH, WALL_GAP, WALL_K = 6.5, 3.0, 10.0  # A, A, eV/A^2.
 O2_BOND, PAIR_CUTOFF = 1.60, 3.50               # A: an existing O2; adsorbate O to free O.
 R_MIN, R_MAX, WINDOW_SPACING = 1.20, 3.50, 0.10  # A: one grid of umbrella centers.
 UMBRELLA_K = 20.0                               # eV/A^2: thermal width 0.036 A at 300 K.
-RELAX_STEPS, ALIGN_STEPS = 4000, 40000          # 2 ps at Q = 0, then 20 ps at constant potential averaging <Delta>.
+RELAX_STEPS, ALIGN_STEPS = 4000, 80000          # 2 ps at Q = 0, then 40 ps at constant potential averaging <Delta>.
 # <Delta> in V. None: each run measures its own over ALIGN_STEPS, then holds V* fixed. A number skips the alignment
 # and gives every run the same V*.
 SHE_OFFSET = None
-EQUIL_STEPS, SAMPLE_STEPS = 2000, 8000          # 1 ps + 4 ps per window: 144 to 151 ps per run.
+EQUIL_STEPS, SAMPLE_STEPS = 2000, 8000          # 1 ps + 4 ps per window: 164 to 171 ps per run.
 TEMPERATURE_K, TIMESTEP_FS, FRICTION_PER_FS = 300.0, 0.5, 0.01
 LOGINTERVAL, TRAJECTORY_INTERVAL, SEED = 20, 400, 7777   # 10 fs records, 0.2 ps frames (the restart points).
-MAX_CHARGE_E, MAX_TEMPERATURE_K, MAX_FORCE_EV_A = 1.5, 1000.0, 100.0   # Stops for an instability only.
+# Stops for an instability only. Q is the charge of the cell: the electrode's own plus 1 e for every proton the
+# reaction has released into the water, which the sheet balances; its mean over the last ps is tested.
+MAX_CHARGE_E, MAX_TEMPERATURE_K, MAX_FORCE_EV_A = 3.0, 1000.0, 100.0
+# The share of its charge the electrode holds, (dWF/dQ)/(dV/dQ) at fixed atoms: 1 while the liquid insulates,
+# lower when the liquid takes charge. Stored in charge_response.json and in every trajectory frame; a run stops
+# below MIN_ELECTRODE_SHARE (0 never stops).
+MIN_ELECTRODE_SHARE = 0.0
+# Closed shells: an atom whose neutral level lies inside its own band gap keeps the electrons its bands hold in
+# the neutral cell, so the charge of the cell goes to the electrode and the liquid insulates at every voltage
+# (no dielectric breakdown). The neutral cell is the model as trained. False runs the model as trained.
+CLOSED_SHELLS = True
 # -------------------------------------------------------------------------- #
 PHYSICAL = ('TARGET_U_SHE DIPOLE_CORRECTION_FRACTION COUNTER_CHARGE_FRACTION COUNTER_CHARGE_WIDTH CAPACITANCE '
             'TAUPHI_FS FIXED_DEPTH WALL_GAP WALL_K O2_BOND PAIR_CUTOFF R_MIN R_MAX WINDOW_SPACING UMBRELLA_K '
             'RELAX_STEPS ALIGN_STEPS SHE_OFFSET EQUIL_STEPS SAMPLE_STEPS TEMPERATURE_K TIMESTEP_FS '
-            'FRICTION_PER_FS LOGINTERVAL SEED').split()
+            'FRICTION_PER_FS LOGINTERVAL SEED CLOSED_SHELLS').split()
 
 
 def plain(value):
@@ -148,15 +159,21 @@ def select_pair(atoms, index, mobile, height):
 def prepare(source, index):
     """Atoms at Q = 0 with the dipole correction plane and the sheet; fixed atoms, wall height and O-O pair."""
     atoms = continuous(source)
-    _, normal, length = open_axis(atoms)
+    axis, normal, length = open_axis(atoms)
+    cut = plane(source, 'dipole_correction_fraction', DIPOLE_CORRECTION_FRACTION)
+    sheet = plane(source, 'counter_charge_fraction', COUNTER_CHARGE_FRACTION)
+    # The model measures heights from the plane half a cell from the dipole correction plane, with the positions
+    # as they are, so the slab goes to the periodic image around that plane. One cell off (a start file centred
+    # on zero whose vacuum gap has its middle just below 0.5), the cell voltage and the work function are volts
+    # off and dV/dQ is more than ten times too large.
+    f = atoms.get_scaled_positions(wrap=False)[:, axis]
+    atoms.positions += np.rint((cut+.5) % 1.-f.mean())*atoms.cell[axis]
     z = atoms.positions@normal
     if length-np.ptp(z) < 12.:
         raise ValueError(f'{index}: only {length-np.ptp(z):.1f} A of vacuum')
     fixed = [int(i) for i in np.flatnonzero(z < z.min()+FIXED_DEPTH)]
     mobile = [int(o) for o in np.flatnonzero(atoms.numbers == 8) if o not in set(fixed)]
     pair, kind = select_pair(atoms, index, mobile, z)
-    cut = plane(source, 'dipole_correction_fraction', DIPOLE_CORRECTION_FRACTION)
-    sheet = plane(source, 'counter_charge_fraction', COUNTER_CHARGE_FRACTION)
     atoms.info = dict(total_charge=0., counter_charge=0., counter_charge_width=COUNTER_CHARGE_WIDTH,
                       dipole_correction_fraction=cut, counter_charge_fraction=sheet)
     return atoms, fixed, mobile, float(z[mobile].max()+WALL_GAP), pair, kind
@@ -211,27 +228,41 @@ def make_stages(distance):
 
 def make_calculator(model_file):
     import torch
-    from mace_scf.calculators.potential_response import MACEPotentialResponse
+    from mace_scf.calculators.volt import MACEVoltCalculator
     torch.set_num_threads(1)
-    return MACEPotentialResponse(model_path=model_file, device=DEVICE, default_dtype='float64', constant_potential=True,
-                                 enable_cueq=ENABLE_CUEQ)
+    return MACEVoltCalculator(model_path=model_file, device=DEVICE, default_dtype='float64', constant_potential=True,
+                              enable_cueq=ENABLE_CUEQ, closed_shells=CLOSED_SHELLS)
 
 
 def charge_check(atoms, dq=2.e-3):
-    """At Q = 0, dE/dQ by central difference must equal the cell voltage, and dV/dQ must be positive."""
-    values = []
-    for q in (-dq, 0., dq):
+    """The charge response at the current Q by central difference. While the liquid insulates, the charge stays on
+    the electrode and the vacuum over the sheet follows it: dWF/dQ = dV/dQ (Gauss). Their ratio is the share of its
+    charge the electrode holds; it falls when the liquid takes charge (dielectric breakdown) and must stay above
+    MIN_ELECTRODE_SHARE."""
+    charge, values = float(atoms.info['total_charge']), []
+    for q in (charge-dq, charge+dq, charge):               # the last evaluation leaves the calculator at the run's Q
         atoms.info.update(total_charge=q, counter_charge=-q)
         atoms.calc.reset()
         energy = atoms.get_potential_energy(apply_constraint=False)
-        values.append((energy, atoms.calc.results['cell_voltage'], atoms.calc.results['work_function']))
-    atoms.info.update(total_charge=0., counter_charge=0.)
-    atoms.calc.reset()
-    (em, vm, wm), (_, v, w), (ep, vp, wp) = values
-    result = dict(cell_voltage_V=v, dE_dQ_fd_V=(ep-em)/(2*dq), work_function_eV=w, delta_V=w-v,
+        values.append((energy, float(atoms.calc.results['cell_voltage']), float(atoms.calc.results['work_function'])))
+    (em, vm, wm), (ep, vp, wp), (_, v, w) = values
+    result = dict(charge_e=charge, cell_voltage_V=v, dE_dQ_fd_V=(ep-em)/(2*dq), work_function_eV=w, delta_V=w-v,
                   dV_dQ_V_per_e=(vp-vm)/(2*dq), dWF_dQ_V_per_e=(wp-wm)/(2*dq))
-    if abs(result['dE_dQ_fd_V']-v) > 5.e-3 or result['dV_dQ_V_per_e'] <= 0.:
-        raise RuntimeError(f'Charge response fails: {result}')
+    result['electrode_share'] = result['dWF_dQ_V_per_e']/result['dV_dQ_V_per_e']
+    # No cell is stiffer than the empty capacitor between the sheet and the nearest atom of the electrode (not H or
+    # O), dV/dQ = d/(eps0 A). One that is has no states for its charge: with CLOSED_SHELLS, a model whose electrode
+    # atoms have closed shells.
+    axis, _, length = open_axis(atoms)
+    f = atoms.get_scaled_positions(wrap=False)[~np.isin(atoms.numbers, [1, 8]), axis]
+    gap = np.abs((f-atoms.info['counter_charge_fraction']+.5) % 1.-.5).min()*length
+    result['empty_capacitor_V_per_e'] = float(180.9513*gap*length/atoms.cell.volume)
+    if result['dV_dQ_V_per_e'] > result['empty_capacitor_V_per_e']:
+        raise RuntimeError(f'The cell is stiffer than its empty capacitor at Q = {charge:+.3f} e: the electrode has '
+                           'no states for its charge (with CLOSED_SHELLS, its atoms have closed shells); '
+                           f'{result}')
+    if result['electrode_share'] < MIN_ELECTRODE_SHARE:
+        raise RuntimeError(f'Dielectric breakdown at Q = {charge:+.3f} e: the electrode holds '
+                           f'{result["electrode_share"]:.0%} of its charge and the liquid takes the rest; {result}')
     return result
 
 
@@ -288,7 +319,10 @@ def simulate(source, index, replica, model_file, model_sha, directory):
     atoms.calc = make_calculator(model_file)
     if state is None:
         MaxwellBoltzmannDistribution(atoms, temperature_K=TEMPERATURE_K, force_temp=True, rng=rng)
-        write_json(directory/'charge_response.json', charge_check(atoms))
+        response = charge_check(atoms)   # at Q = 0: dE/dQ must equal the cell voltage, and dV/dQ be positive
+        if abs(response['dE_dQ_fd_V']-response['cell_voltage_V']) > 5.e-3 or response['dV_dQ_V_per_e'] <= 0.:
+            raise RuntimeError(f'Charge response fails: {response}')
+        write_json(directory/'charge_response.json', response)
     with ExitStack() as stack:
         dyn = stack.enter_context(NVTPhiLangevin(
             atoms, timestep=TIMESTEP_FS*units.fs, temperature_K=TEMPERATURE_K, friction=FRICTION_PER_FS/units.fs,
@@ -301,6 +335,7 @@ def simulate(source, index, replica, model_file, model_sha, directory):
         trajectory = stack.enter_context(Trajectory(traj_path, 'a'))
         stream = stack.enter_context(csv_path.open('a', newline='', buffering=1))
         writer, last = None, -1 if state is None else state['step']
+        recent = deque(maxlen=max(round(1000./(LOGINTERVAL*TIMESTEP_FS)), 1))   # the charges of the last ps
         start = dyn.nsteps-done
 
         def record():
@@ -311,10 +346,12 @@ def simulate(source, index, replica, model_file, model_sha, directory):
             stage, r = stages[stage_id], atoms.calc.results
             energy = float(atoms.get_potential_energy(apply_constraint=False))
             forces, temperature, charge = atoms.get_forces(md=True), float(atoms.get_temperature()), dyn.electrode_charge
-            if (not np.isfinite(forces).all() or temperature > MAX_TEMPERATURE_K or abs(charge) > MAX_CHARGE_E
-                    or np.linalg.norm(forces, axis=1).max() > MAX_FORCE_EV_A):
-                raise RuntimeError(f'Stopped at step {dyn.nsteps}: T = {temperature:.0f} K, Q = {charge:+.3f} e or '
-                                   'a force is out of range; inspect the last records')
+            recent.append(charge)
+            mean_charge = float(np.mean(recent))
+            if (not np.isfinite(forces).all() or np.linalg.norm(forces, axis=1).max() > MAX_FORCE_EV_A
+                    or temperature > MAX_TEMPERATURE_K or abs(mean_charge) > MAX_CHARGE_E):
+                raise RuntimeError(f'Stopped at step {dyn.nsteps}: T = {temperature:.0f} K, <Q> = {mean_charge:+.3f} e '
+                                   'over the last ps or a force is out of range; inspect the last records')
             _, umbrella, distance = bias.evaluate(atoms)
             row = dict(step=dyn.nsteps, time_fs=dyn.nsteps*TIMESTEP_FS, stage=stage['stage'], window=stage['window'],
                        center_A=bias.center, distance_A=distance, bias_eV=umbrella, energy_model_eV=energy,
@@ -331,8 +368,10 @@ def simulate(source, index, replica, model_file, model_sha, directory):
             writer.writerow(row)
             if dyn.nsteps % TRAJECTORY_INTERVAL:
                 return
+            response = charge_check(atoms)
             frame = atoms.copy()
             frame.set_constraint([])
+            frame.info.update(electrode_share=response['electrode_share'], dV_dQ_V_per_e=response['dV_dQ_V_per_e'])
             frame.info['restart'] = dict(step=dyn.nsteps, stage=stage_id, done=dyn.nsteps-start,
                                          rng=rng.bit_generator.state, potentiostat=dyn.potentiostat_state())
             trajectory.write(frame, energy=energy, forces=forces)

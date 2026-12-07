@@ -8,7 +8,7 @@ from matplotlib.transforms import Affine2D
 import numpy as np
 from ase.io import read
 from ase.visualize.plot import plot_atoms
-from mace_scf.calculators.potential_response import MACEPotentialResponse
+from mace_scf.calculators.volt import MACEVoltCalculator
 from mace_scf.data.new_atomic_data import applied_sawtooth
 
 ATOMS_FILE = 'IrO2OH_110_mdinit_0_50_vasp_sp.xyz'
@@ -144,7 +144,7 @@ def plot_frame(atoms, calculator, index):
 
 
 def main():
-    calculator = MACEPotentialResponse(model_path=MODEL_FILE, device=DEVICE, info_keys=INFO_KEYS)
+    calculator = MACEVoltCalculator(model_path=MODEL_FILE, device=DEVICE, info_keys=INFO_KEYS)
     frames = read(ATOMS_FILE, index=':')
     for index in FRAME_INDEXES:
         plot_frame(frames[index], calculator, index)

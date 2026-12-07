@@ -9,16 +9,21 @@ import mace_scf.data
 SHE_ABSOLUTE_V = 4.44  # Trasatti's absolute SHE potential at 298.15 K, IUPAC
 
 
-class MACEPotentialResponse(Calculator):
+class MACEVoltCalculator(Calculator):
     """ASE calculator of a PotentialResponse model at the total charge, counter charge and field in atoms.info.
 
     A slab is periodic along two cell vectors. Along the third, atoms.info gives as fractions the dipole
     correction plane (dipole_correction_fraction) and the counter charge sheet (counter_charge_fraction, of
     width counter_charge_width); info_keys maps these names to other keys of atoms.info, as the info_keys of a
-    training config do. With constant_potential the counter charge stands for solvated ions and acts through
-    electrostatics only. With band_edges it also returns the valence band maximum, the conduction band minimum
-    and the band gap. A model of spin-polarized data also returns the magnetic moments of the atoms (magmoms) and
-    of the cell (magmom), in Bohr magnetons.
+    training config do. The model measures heights from the plane half a cell from the dipole correction plane
+    with the positions as they are, so the atoms must lie within half a cell of that plane, not in another
+    periodic image of it. With constant_potential the counter charge stands for solvated ions and acts through
+    electrostatics only. With closed_shells every closed shell keeps the electrons it holds in the neutral
+    cell: the bands of an atom whose neutral level lies inside its band gap take no charge from the cell or the
+    sheet (PotentialResponse.forward), so the liquid of a cell with a metal electrode insulates at every voltage,
+    and the neutral cell without a sheet is the model unchanged. With band_edges it also returns the valence band maximum, the conduction band minimum and the band
+    gap. A model of spin-polarized data also returns the magnetic moments of the atoms (magmoms) and of the cell
+    (magmom), in Bohr magnetons.
     """
 
     implemented_properties = ['energy', 'free_energy', 'forces', 'dipole', 'charges', 'fermi_level',
@@ -27,7 +32,7 @@ class MACEPotentialResponse(Calculator):
                               'band_gap', 'magmom', 'magmoms']
 
     def __init__(self, model_path, device='cuda', default_dtype='float64', constant_potential=False,
-                 enable_cueq=False, band_edges=False, info_keys=None, **kwargs):
+                 enable_cueq=False, band_edges=False, closed_shells=False, info_keys=None, **kwargs):
         Calculator.__init__(self, **kwargs)
         torch_tools.set_default_dtype(default_dtype)
         self.device = torch_tools.init_device(device)
@@ -39,6 +44,7 @@ class MACEPotentialResponse(Calculator):
         self.model.eval().requires_grad_(False)
         self.constant_potential = constant_potential
         self.band_edges = bool(band_edges)
+        self.closed_shells = bool(closed_shells)
         self.z_table = AtomicNumberTable([int(z) for z in self.model.atomic_numbers])
         names = ('total_charge', 'counter_charge', 'counter_charge_width', 'counter_charge_fraction',
                  'dipole_correction_fraction', 'external_field')
@@ -62,10 +68,18 @@ class MACEPotentialResponse(Calculator):
             missing = [keys[name] for name in needed if keys[name] not in self.atoms.info]
             if missing:
                 raise ValueError(f'A slab needs {missing} in atoms.info, as fractions along its non-periodic axis')
+            if self.atoms.pbc.sum() == 2:
+                # One cell off, the cell voltage and the work function are volts off and dV/dQ ten times too large.
+                axis = int(np.flatnonzero(~self.atoms.pbc)[0])
+                center = (float(self.atoms.info[keys['dipole_correction_fraction']])+.5) % 1.
+                if np.abs(self.atoms.get_scaled_positions(wrap=False)[:, axis]-center).max() > .5:
+                    raise ValueError('The atoms of a slab must lie within half a cell of the plane half a cell from '
+                                     'the dipole correction plane (atoms.positions in that periodic image)')
         config = mace.data.config_from_atoms(self.atoms, key_specification=self.keyspec)
         data = mace_scf.data.ExtAtomicData.from_config(config, z_table=self.z_table, cutoff=float(self.model.r_max))
         batch = torch_geometric.batch.Batch.from_data_list([data]).to(self.device)
-        output = self.model(batch.to_dict(), compute_force=True, band_edges=self.band_edges)
+        output = self.model(batch.to_dict(), compute_force=True, band_edges=self.band_edges,
+                            closed_shells=self.closed_shells)
         output = {key: value.detach() if isinstance(value, torch.Tensor) else value for key, value in output.items()}
         fermi_level, vacuum_potential = float(output['fermi_level'][0]), float(output['vacuum_potential'][0])
         work_function, cell_voltage = vacuum_potential-fermi_level, float(output['cell_voltage'][0])

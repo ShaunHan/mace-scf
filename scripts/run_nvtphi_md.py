@@ -5,6 +5,8 @@ vs SHE, all from ATOMS_FILE (the start of run_nvt_md.py) and in parallel.
 Each run holds V* = 4.44 V + U* - DELTA_Q0 between the electrode and the counter charge sheet with NVTPhiLangevin
 (Deissenbeck et al., PRL 126, 136803, Eq. 7). DELTA_Q0 = <Delta phi_vac-cc>_0 of the fixed Q = 0 run sets the SHE scale,
 one value for all runs. The runs differ only in V* and the random seed.
+A wall WALL_GAP above the water of ATOMS_FILE keeps every molecule in the film. Every trajectory frame stores the share
+of its charge the electrode holds, electrode_share (see MIN_ELECTRODE_SHARE).
 Each run writes OUTPUT_ROOT/U_<U*>/md.csv and md.traj; a later start continues every run from its own md.traj. At the
 end, per run: <Q>, <U> and the capacitance var(Q)/kT; over all runs: the fit <Q> = C (U* - U_PZC).
 """
@@ -12,6 +14,7 @@ import json
 import multiprocessing as mp
 import os
 import traceback
+from collections import deque
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -19,7 +22,7 @@ for _name in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
     os.environ[_name] = '1'
 import numpy as np
 from ase import units
-from ase.constraints import FixCom
+from ase.constraints import FixCom, Hookean
 from ase.io import read
 from ase.io.trajectory import Trajectory
 
@@ -35,7 +38,16 @@ CAPACITANCE, TAUPHI_FS = 0.05, 100.0            # C0 (e/V, whole cell) and tau s
 TEMPERATURE_K, TIMESTEP_FS, FRICTION_PER_FS = 300.0, 0.5, 0.01
 EQUILIBRATION_PS, PRODUCTION_PS = 100.0, 900.0  # 1000 ps = 2e6 steps per run
 SAMPLE_INTERVAL, TRAJECTORY_INTERVAL, SEED = 20, 1000, 7777
-MAX_CHARGE_E = 1.0                              # Stop a run if |Q| exceeds it: the model has left its range.
+WALL_GAP, WALL_K = 3.0, 10.0                    # A, eV/A^2: a wall above the water film; no molecule leaves it.
+MAX_CHARGE_E = 1.0                              # Stop a run if the mean |Q| of the last ps exceeds it.
+# The share of its charge the electrode holds, (dWF/dQ)/(dV/dQ) at fixed atoms: 1 while the liquid insulates,
+# lower when the liquid takes charge. Stored in every trajectory frame; a run stops below MIN_ELECTRODE_SHARE
+# (0 never stops).
+MIN_ELECTRODE_SHARE = 0.0
+# Closed shells: an atom whose neutral level lies inside its own band gap keeps the electrons its bands hold in
+# the neutral cell, so the charge of the cell goes to the electrode and the liquid insulates at every voltage
+# (no dielectric breakdown). The neutral cell is the model as trained. False runs the model as trained.
+CLOSED_SHELLS = True
 SHE_ABSOLUTE_V = 4.44                           # absolute SHE potential (Trasatti, IUPAC)
 # -------------------------------------------------------------------------- #
 COLUMNS = ['step', 'time_ps', 'charge_e', 'temperature_K', 'energy_eV', 'work_function_eV', 'fermi_level_eV',
@@ -51,10 +63,39 @@ def jackknife(x, blocks=10):
 
 def calculator():
     import torch
-    from mace_scf.calculators.potential_response import MACEPotentialResponse
+    from mace_scf.calculators.volt import MACEVoltCalculator
     torch.set_num_threads(1)
-    return MACEPotentialResponse(model_path=MODEL_FILE, device=DEVICE, default_dtype=DTYPE, constant_potential=True,
-                                 enable_cueq=ENABLE_CUEQ)
+    return MACEVoltCalculator(model_path=MODEL_FILE, device=DEVICE, default_dtype=DTYPE, constant_potential=True,
+                              enable_cueq=ENABLE_CUEQ, closed_shells=CLOSED_SHELLS)
+
+
+def charge_check(atoms, step, dq=2.e-3):
+    """Stop at dielectric breakdown. While the liquid insulates, the charge stays on the electrode and the vacuum over
+    the sheet follows it: dWF/dQ = dV/dQ (Gauss), by central difference at the current Q. Their ratio is the share of
+    its charge the electrode holds; it falls when the liquid takes charge."""
+    charge, values = float(atoms.info['total_charge']), []
+    for q in (charge-dq, charge+dq, charge):               # the last evaluation leaves the calculator at the run's Q
+        atoms.info.update(total_charge=q, counter_charge=-q)
+        atoms.calc.reset()
+        atoms.get_potential_energy(apply_constraint=False)
+        values.append((float(atoms.calc.results['cell_voltage']), float(atoms.calc.results['work_function'])))
+    (vm, wm), (vp, wp), _ = values
+    share = (wp-wm)/(vp-vm)
+    # No cell is stiffer than the empty capacitor between the sheet and the nearest atom of the electrode (not H or
+    # O), dV/dQ = d/(eps0 A). One that is has no states for its charge: with CLOSED_SHELLS, a model whose electrode
+    # atoms have closed shells.
+    f = atoms.get_scaled_positions(wrap=False)[~np.isin(atoms.numbers, [1, 8]), 2]
+    gap = np.abs((f-atoms.info['counter_charge_fraction']+.5) % 1.-.5).min()
+    empty = 180.9513*gap*atoms.cell.volume/np.linalg.norm(np.cross(atoms.cell[0], atoms.cell[1]))**2
+    if (vp-vm)/(2*dq) > empty:
+        raise RuntimeError(f'Stopped at step {step}: dV/dQ = {(vp-vm)/(2*dq):.1f} V/e at Q = {charge:+.3f} e, stiffer '
+                           f'than the empty capacitor ({empty:.1f} V/e): the electrode has no states for its charge '
+                           '(with CLOSED_SHELLS, its atoms have closed shells)')
+    if share < MIN_ELECTRODE_SHARE:
+        raise RuntimeError(f'Stopped at step {step}: dielectric breakdown at Q = {charge:+.3f} e, the electrode holds '
+                           f'{share:.0%} of its charge (dWF/dQ = {(wp-wm)/(2*dq):.3f}, dV/dQ = {(vp-vm)/(2*dq):.3f} '
+                           'V/e) and the liquid takes the rest')
+    return share
 
 
 def simulate(k, voltage, directory):
@@ -74,7 +115,11 @@ def simulate(k, voltage, directory):
                   'counter_charge_fraction': plane('counter_charge'),
                   'dipole_correction_fraction': plane('dipole_correction'),
                   'total_charge': charge, 'counter_charge': -charge}
-    atoms.set_constraint(FixCom())    # the thermostat noise would move the cell against the sheet and dipole planes
+    # A wall above the film: a molecule that evaporates would cross the vacuum to the back of the slab. Then FixCom:
+    # the thermostat noise would move the cell against the wall, the sheet and the dipole plane.
+    water = np.flatnonzero(np.isin(atoms.numbers, [1, 8]))
+    wall = read(ATOMS_FILE).positions[water, 2].max()+WALL_GAP
+    atoms.set_constraint([Hookean(a1=int(i), a2=(0., 0., 1., -wall), k=WALL_K) for i in water]+[FixCom()])
     if not atoms.get_momenta().any():
         MaxwellBoltzmannDistribution(atoms, temperature_K=TEMPERATURE_K, rng=np.random.default_rng([SEED, k]))
         Stationary(atoms)
@@ -90,6 +135,7 @@ def simulate(k, voltage, directory):
         stream = stack.enter_context(csv_path.open('a', buffering=1))
         trajectory = stack.enter_context(Trajectory(traj_path, 'a'))
         last = step if resume else -1
+        recent = deque(maxlen=max(round(1000./(SAMPLE_INTERVAL*TIMESTEP_FS)), 1))   # the charges of the last ps
 
         def record():
             nonlocal last
@@ -97,15 +143,20 @@ def simulate(k, voltage, directory):
             if n <= last:
                 return                          # ASE also observes the first step of a run
             last, r, q = n, atoms.calc.results, dyn.electrode_charge
-            if abs(q) > MAX_CHARGE_E:
-                raise RuntimeError(f'Stopped at step {n}: |Q| = {abs(q):.3f} e exceeds MAX_CHARGE_E')
+            recent.append(q)
+            if abs(np.mean(recent)) > MAX_CHARGE_E:
+                raise RuntimeError(f'Stopped at step {n}: <Q> = {np.mean(recent):+.3f} e over the last ps exceeds '
+                                   'MAX_CHARGE_E')
             phi, v = float(r['work_function']), float(r['cell_voltage'])
             stream.write(','.join(f'{x:.10g}' for x in (
                 n, n*TIMESTEP_FS/1000., q, atoms.get_temperature(), float(r['energy']), phi,
                 float(r['fermi_level']), float(r['vacuum_potential']), v, phi-v, phi-SHE_ABSOLUTE_V))+'\n')
             if n % TRAJECTORY_INTERVAL == 0:
-                atoms.info['md_step'] = n
+                atoms.info.update(md_step=n, electrode_share=charge_check(atoms, n))
+                held = atoms.constraints
+                atoms.constraints = []          # frames without the wall and FixCom
                 trajectory.write(atoms)
+                atoms.constraints = held
 
         dyn.attach(record, interval=SAMPLE_INTERVAL)
         record()

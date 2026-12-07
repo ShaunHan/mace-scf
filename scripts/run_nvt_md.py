@@ -9,6 +9,7 @@ stored in the structure file, only marks where the model averages the potential,
     the voltage              dE/dQ = e<phi>_cc - mu    (from the electrode to the sheet plane),
     the drop                 Delta phi_vac-cc = (Phi - dE/dQ)/e,
     the electrode potential  U = Phi/e - 4.44 V vs SHE.
+A wall WALL_GAP above the water of ATOMS_FILE keeps every molecule in the film.
 Replica k writes OUTPUT_ROOT/run_k/md.csv and md.traj; a later start continues every replica from its own md.traj.
 At the end: <U>_0 (the PZC of this ensemble), <dE/dQ>_0 and <Delta phi_vac-cc>_0 per replica and over all replicas,
 with the error of the pooled mean from the scatter of the replica means, in OUTPUT_ROOT/summary.json.
@@ -24,7 +25,7 @@ for _name in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
     os.environ[_name] = '1'
 import numpy as np
 from ase import units
-from ase.constraints import FixCom
+from ase.constraints import FixCom, Hookean
 from ase.io import read
 from ase.io.trajectory import Trajectory
 
@@ -38,6 +39,7 @@ DEVICE, DTYPE, ENABLE_CUEQ = 'cuda', 'float64', True
 TEMPERATURE_K, TIMESTEP_FS, FRICTION_PER_FS = 300.0, 0.5, 0.01
 EQUILIBRATION_PS, PRODUCTION_PS = 100.0, 900.0    # 1000 ps = 2e6 steps; the contact layer settles in ~50 ps
 SAMPLE_INTERVAL, TRAJECTORY_INTERVAL, SEED = 20, 1000, 7777
+WALL_GAP, WALL_K = 3.0, 10.0                    # A, eV/A^2: a wall above the water film; no molecule leaves it.
 SHE_ABSOLUTE_V = 4.44                              # absolute SHE potential (Trasatti, IUPAC)
 # -------------------------------------------------------------------------- #
 COLUMNS = ['step', 'time_ps', 'charge_e', 'temperature_K', 'energy_eV', 'work_function_eV', 'fermi_level_eV',
@@ -54,10 +56,10 @@ def jackknife(x, blocks=10):
 
 def calculator():
     import torch
-    from mace_scf.calculators.potential_response import MACEPotentialResponse
+    from mace_scf.calculators.volt import MACEVoltCalculator
     torch.set_num_threads(1)
-    return MACEPotentialResponse(model_path=MODEL_FILE, device=DEVICE, default_dtype=DTYPE, constant_potential=True,
-                                 enable_cueq=ENABLE_CUEQ)
+    return MACEVoltCalculator(model_path=MODEL_FILE, device=DEVICE, default_dtype=DTYPE, constant_potential=True,
+                              enable_cueq=ENABLE_CUEQ)
 
 
 def simulate(k, directory):
@@ -77,7 +79,11 @@ def simulate(k, directory):
                   'counter_charge_fraction': plane('counter_charge'),
                   'dipole_correction_fraction': plane('dipole_correction'),
                   'total_charge': charge, 'counter_charge': -charge}
-    atoms.set_constraint(FixCom())    # the thermostat noise would move the cell against the sheet and dipole planes
+    # A wall above the film: a molecule that evaporates would cross the vacuum to the back of the slab. Then FixCom:
+    # the thermostat noise would move the cell against the wall, the sheet and the dipole plane.
+    water = np.flatnonzero(np.isin(atoms.numbers, [1, 8]))
+    wall = read(ATOMS_FILE).positions[water, 2].max()+WALL_GAP
+    atoms.set_constraint([Hookean(a1=int(i), a2=(0., 0., 1., -wall), k=WALL_K) for i in water]+[FixCom()])
     if not atoms.get_momenta().any():
         MaxwellBoltzmannDistribution(atoms, temperature_K=TEMPERATURE_K, rng=np.random.default_rng([SEED, k]))
         Stationary(atoms)
@@ -105,7 +111,10 @@ def simulate(k, directory):
                 float(r['fermi_level']), float(r['vacuum_potential']), v, phi-v, phi-SHE_ABSOLUTE_V))+'\n')
             if n % TRAJECTORY_INTERVAL == 0:
                 atoms.info['md_step'] = n
+                held = atoms.constraints
+                atoms.constraints = []          # frames without the wall and FixCom
                 trajectory.write(atoms)
+                atoms.constraints = held
 
         atoms.get_forces(md=True)
         dyn.attach(record, interval=SAMPLE_INTERVAL)
