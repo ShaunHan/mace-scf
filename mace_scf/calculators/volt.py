@@ -18,12 +18,12 @@ class MACEVoltCalculator(Calculator):
     training config do. The model measures heights from the plane half a cell from the dipole correction plane
     with the positions as they are, so the atoms must lie within half a cell of that plane, not in another
     periodic image of it. With constant_potential the counter charge stands for solvated ions and acts through
-    electrostatics only. With closed_shells every closed shell keeps the electrons it holds in the neutral
-    cell: the bands of an atom whose neutral level lies inside its band gap take no charge from the cell or the
-    sheet (PotentialResponse.forward), so the liquid of a cell with a metal electrode insulates at every voltage,
-    and the neutral cell without a sheet is the model unchanged. With band_edges it also returns the valence band maximum, the conduction band minimum and the band
-    gap. A model of spin-polarized data also returns the magnetic moments of the atoms (magmoms) and of the cell
-    (magmom), in Bohr magnetons.
+    electrostatics only. With insulating_atom_charge_constraint every insulating atom, one whose bands have no
+    states at its neutral level, keeps the electrons its bands hold in the neutral cell: its bands take no charge
+    from the cell or the sheet (PotentialResponse.forward), so the liquid of a cell with a metal electrode stays
+    insulating at every voltage, and the neutral cell without a sheet is the model unchanged. With band_edges it
+    also returns the valence band maximum, the conduction band minimum and the band gap. A model of spin-polarized
+    data also returns the magnetic moments of the atoms (magmoms) and of the cell (magmom), in Bohr magnetons.
     """
 
     implemented_properties = ['energy', 'free_energy', 'forces', 'dipole', 'charges', 'fermi_level',
@@ -32,7 +32,8 @@ class MACEVoltCalculator(Calculator):
                               'band_gap', 'magmom', 'magmoms']
 
     def __init__(self, model_path, device='cuda', default_dtype='float64', constant_potential=False,
-                 enable_cueq=False, band_edges=False, closed_shells=False, info_keys=None, **kwargs):
+                 enable_cueq=False, band_edges=False, insulating_atom_charge_constraint=False, info_keys=None,
+                 **kwargs):
         Calculator.__init__(self, **kwargs)
         torch_tools.set_default_dtype(default_dtype)
         self.device = torch_tools.init_device(device)
@@ -44,7 +45,7 @@ class MACEVoltCalculator(Calculator):
         self.model.eval().requires_grad_(False)
         self.constant_potential = constant_potential
         self.band_edges = bool(band_edges)
-        self.closed_shells = bool(closed_shells)
+        self.insulating_atom_charge_constraint = bool(insulating_atom_charge_constraint)
         self.z_table = AtomicNumberTable([int(z) for z in self.model.atomic_numbers])
         names = ('total_charge', 'counter_charge', 'counter_charge_width', 'counter_charge_fraction',
                  'dipole_correction_fraction', 'external_field')
@@ -79,7 +80,7 @@ class MACEVoltCalculator(Calculator):
         data = mace_scf.data.ExtAtomicData.from_config(config, z_table=self.z_table, cutoff=float(self.model.r_max))
         batch = torch_geometric.batch.Batch.from_data_list([data]).to(self.device)
         output = self.model(batch.to_dict(), compute_force=True, band_edges=self.band_edges,
-                            closed_shells=self.closed_shells)
+                            insulating_atom_charge_constraint=self.insulating_atom_charge_constraint)
         output = {key: value.detach() if isinstance(value, torch.Tensor) else value for key, value in output.items()}
         fermi_level, vacuum_potential = float(output['fermi_level'][0]), float(output['vacuum_potential'][0])
         work_function, cell_voltage = vacuum_potential-fermi_level, float(output['cell_voltage'][0])

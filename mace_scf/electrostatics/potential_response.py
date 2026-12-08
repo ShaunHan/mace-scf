@@ -369,25 +369,23 @@ class AtomicResponse(nn.Module):
         plus its band offset."""
         return band_offset-bias
 
-    def open_shell(self, origin, opening, splitting=None):
-        """How far the bands of every atom are connected to its neutral level, from 0 to 1.
+    def metallic(self, coefficients, origin, opening, splitting=None):
+        """How far every atom has states at its neutral level, from 0 (insulating) to 1 (metallic).
 
-        The band opening of an atom is the gap of its bands, from -opening/2 to opening/2 on its energy grid. An atom
-        whose neutral level lies in one of its bands, or whose two halves overlap, has an open shell (1): its bands
-        have states at its neutral level, as in a metal, at a radical or at an ion. An atom whose neutral level lies
-        inside its gap has a closed shell: of a packet of states of the smearing width w at the band edge a distance
-        d away, the tail exp(-(d/w)^2) reaches its neutral level, and the atom is connected to its lower or to its
-        upper band, 1 - (1 - lower tail)(1 - upper tail), which is 0 deep in the gap. With a spin splitting it is
-        connected through the states of either spin. At a band edge it is 1 with no slope, so its derivative is
-        continuous.
+        An atom whose bands have states at its neutral level is metallic (1), as in a metal, at a radical or at an
+        ion: a small change of its level moves electrons in or out of its bands. An atom whose neutral level lies
+        inside a gap of its local density of states is insulating (0), as in an insulator or a molecular liquid: its
+        bands take charge only once its level is driven across the gap to a band edge. The states are read where
+        they are: the density of states of the bands of the atom at its neutral level, the tails of all its states
+        that reach it, moved by its band opening and, with a spin splitting, those of both spins. A model may hold
+        the gap of an atom in its band opening or in its states, which then have none near its neutral level: both
+        read as no states there. They are counted against BACKGROUND_START, the states inside a gap that every atom
+        starts with: 1 - exp(-(states/BACKGROUND_START)^2), which is 1 where a band has its states and 0 with no
+        slope where it has none.
         """
-        def closed(neutral):
-            lower = (neutral+.5*opening).clamp_min(0.)/self.dos_width
-            upper = (.5*opening-neutral).clamp_min(0.)/self.dos_width
-            return torch.expm1(-lower*lower)*torch.expm1(-upper*upper)
-        if splitting is None:
-            return 1.-closed(origin)
-        return 1.-closed(origin-.5*splitting)*closed(origin+.5*splitting)
+        states = self.charge(coefficients, origin, opening, torch.zeros_like(origin), origin=origin,
+                             splitting=splitting)[1]
+        return -torch.expm1(-(states/BACKGROUND_START).square())
 
     def places(self, level, opening):
         """The level of every atom from each of its energies (..., atoms, energies): the energies of the grid, the
@@ -1002,10 +1000,10 @@ class PotentialResponse(ScaleShiftMACE):
         derivatives. The moments of order l >= 1, linear in their fields, are eliminated first (screen_moments).
         Returns the state, the local energy and the levels b_i + v_i - (Kp)_i - mu of the atoms.
 
-        With rest, the levels of the atoms in the neutral cell, every closed shell keeps the electrons it holds
-        there (forward): the bands of an atom respond by its open shell (AtomicResponse.open_shell) and hold the
-        rest of their charge at its value in the neutral cell, those of an atom whose neutral level lies inside
-        its band gap all of it; its background, the states in its gap, responds as before. The integral of the
+        With rest, the levels of the atoms in the neutral cell, every insulating atom keeps its charge (forward):
+        the bands of an atom respond as far as it is metallic (AtomicResponse.metallic) and hold the rest of their
+        charge at its value in the neutral cell, those of an insulating atom, one without band states at its neutral
+        level, all of it; its background, the states in its gap, responds as before. The integral of the
         held charge continues from the neutral cell as a straight line. This is the minimum of the energy of the
         model under the constraint: in the neutral cell it is that of the model, and a band takes charge only on
         an atom that has its states at its neutral level, at every voltage.
@@ -1024,12 +1022,13 @@ class PotentialResponse(ScaleShiftMACE):
         origin = self.response.origin(bias, band_offset)*mask
         kept = kept_integral = torch.zeros_like(origin)
         if rest is not None:
-            shell, empty = self.response.open_shell(origin, opening, splitting), torch.zeros_like(background)
-            kept = (1.-shell)*self.response.charge(coefficients, rest+origin, opening, empty, origin=origin,
-                                                   splitting=splitting)[0]
-            kept_integral = (1.-shell)*self.response.energy(coefficients, rest+origin, origin, opening, empty,
-                                                            splitting)-kept*rest
-            coefficients = coefficients*shell[..., None]
+            metallic, empty = (self.response.metallic(coefficients, origin, opening, splitting),
+                               torch.zeros_like(background))
+            kept = (1.-metallic)*self.response.charge(coefficients, rest+origin, opening, empty, origin=origin,
+                                                      splitting=splitting)[0]
+            kept_integral = (1.-metallic)*self.response.energy(coefficients, rest+origin, origin, opening, empty,
+                                                               splitting)-kept*rest
+            coefficients = coefficients*metallic[..., None]
 
         def dual(p, mu, kp):
             delta = (base-kp-mu[:, None])*mask
@@ -1087,7 +1086,7 @@ class PotentialResponse(ScaleShiftMACE):
         return state, energy, level
 
     def forward(self, data, training=False, compute_force=True, compute_virials=False, compute_stress=False,
-                band_edges=False, dos=False, closed_shells=False, **kwargs):
+                band_edges=False, dos=False, insulating_atom_charge_constraint=False, **kwargs):
         if compute_virials or compute_stress:
             raise NotImplementedError('PotentialResponse computes no stress')
         if data['positions'].is_cuda and torch.backends.cuda.preferred_linalg_library().name != 'Cusolver':
@@ -1104,13 +1103,13 @@ class PotentialResponse(ScaleShiftMACE):
             response = self.response(*self.response.features(space.pack(scalars), space.pack(vectors)), space.attrs,
                                      space.present)
             rest = None
-            if closed_shells and bool(((charge != 0) | (counter != 0)).any()):
-                # Closed shells, for molecular dynamics at a charge or a potential. The model is first solved in
-                # the neutral cell, the same atoms with no charge on the cell and none on the sheet, where it is
-                # the model as trained. The charge of the cell then enters the bands of the open shells alone
-                # (minimum): an atom whose neutral level lies inside its band gap keeps the electrons it holds
-                # in the neutral cell, at every voltage. The energy is that of this constrained state and the
-                # forces and the Fermi level are its derivatives.
+            if insulating_atom_charge_constraint and bool(((charge != 0) | (counter != 0)).any()):
+                # The insulating atom charge constraint, for molecular dynamics at a charge or a potential. The model
+                # is first solved in the neutral cell, the same atoms with no charge on the cell and none on the
+                # sheet, where it is the model as trained. The charge of the cell then enters the bands of the
+                # metallic atoms alone (minimum): an insulating atom, one without band states at its neutral level,
+                # keeps the electrons it holds in the neutral cell, at every voltage. The energy is that of this
+                # constrained state and the forces and the Fermi level are its derivatives.
                 neutral = FourierSpace(self, {**data, 'counter_charge': torch.zeros_like(counter)}, positions)
                 rest = self.minimum(response, neutral, torch.zeros_like(charge).to(space.volume))[2]
             state, response_energy, level = self.minimum(response, space, charge.to(space.volume), rest)

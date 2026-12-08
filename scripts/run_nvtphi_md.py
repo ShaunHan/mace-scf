@@ -1,14 +1,24 @@
 #!/usr/bin/env python3
-"""Constant potential MD of Pt(111) in water with MACE-VOLT at N_RUNS potentials U*, evenly spaced from U_MIN to U_MAX
-vs SHE, all from ATOMS_FILE (the start of run_nvt_md.py) and in parallel.
+"""Constant potential MD of Pt(111) in water with MACE-VOLT: N_RUNS runs on a ladder of cell voltages, in parallel.
 
-Each run holds V* = 4.44 V + U* - DELTA_Q0 between the electrode and the counter charge sheet with NVTPhiLangevin
-(Deissenbeck et al., PRL 126, 136803, Eq. 7). DELTA_Q0 = <Delta phi_vac-cc>_0 of the fixed Q = 0 run sets the SHE scale,
-one value for all runs. The runs differ only in V* and the random seed.
-A wall WALL_GAP above the water of ATOMS_FILE keeps every molecule in the film. Every trajectory frame stores the share
-of its charge the electrode holds, electrode_share (see MIN_ELECTRODE_SHARE).
+Run k holds V* = 4.44 V + U* - DELTA_Q0 between the electrode and the counter charge sheet with NVTPhiLangevin
+(Deissenbeck et al., PRL 126, 136803, Eq. 7), U* evenly spaced from U_MIN to U_MAX, and starts from frame k of
+ATOMS_FILE (the start frames of run_nvt_md.py, modulo their number). The runs differ only in V*, the start frame and
+the random seed.
+V* is what a run holds, exactly. Its potential on the SHE scale is the one it samples, <U> = <WF>/e - 4.44 V. The drop
+from the sheet to the vacuum, Delta phi_vac-cc = WF/e - dE/dQ, changes with the charge, so <U> = U* only at zero charge
+and only if DELTA_Q0 is the <Delta phi_vac-cc>_0 of this model (run_nvt_md.py prints it). A DELTA_Q0 that is off shifts
+the ladder and nothing else: every result below is read from sampled values.
+A wall WALL_GAP above the water of the start frame keeps every molecule in the water. Every sample records ions, the
+number of O that do not hold two H (0 while all of it is water), and every trajectory frame the share of its charge the
+electrode holds, electrode_share (see MIN_ELECTRODE_SHARE).
 Each run writes OUTPUT_ROOT/U_<U*>/md.csv and md.traj; a later start continues every run from its own md.traj. At the
-end, per run: <Q>, <U> and the capacitance var(Q)/kT; over all runs: the fit <Q> = C (U* - U_PZC).
+end, per run: <Q>, <U>, <Delta phi_vac-cc> and the two slopes its fluctuations give exactly, d<Q>/dV* = var(Q)/kT and
+d<U>/dV* = cov(U, Q)/kT; over all runs, two lines through the run means with errors from the scatter of the runs
+about them, in OUTPUT_ROOT/summary.json:
+    <Q> = C_cc (V* - V_0)    the capacitance to the sheet and the voltage of zero charge,
+    <U> = U_PZC + <Q>/C      the potential of zero charge and the capacitance on the SHE scale (those of experiment),
+and the same C from the fluctuations inside the runs, var(Q)/cov(U, Q), which needs no ladder.
 """
 import json
 import multiprocessing as mp
@@ -23,35 +33,38 @@ for _name in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
 import numpy as np
 from ase import units
 from ase.constraints import FixCom, Hookean
+from ase.geometry import get_distances
 from ase.io import read
 from ase.io.trajectory import Trajectory
 
 # ------------------------------ user settings ------------------------------ #
-MODEL_FILE = '/fs/cephfs/data/qm_inorganics/shuang/electrocatalysis/Pt_111/ml_training/final_training_3/models/fit_0_stage4.model'
-ATOMS_FILE = 'PtOH_111_md_init.xyz'             # the same start as run_nvt_md.py
+MODEL_FILE = 'fit_0_stage4_Pt.model'
+ATOMS_FILE = 'PtOH_111_md_start.xyz'            # the start frames of run_nvt_md.py; run k starts from frame k
 OUTPUT_ROOT = 'nvtphi_md'
-U_MIN, U_MAX, N_RUNS = 0.30, 0.50, 10          # V vs SHE: the target potentials U*
-DELTA_Q0 = 3.627                                # V: <Delta phi_vac-cc>_0 of the fixed Q = 0 run (nvt_md, 100-514 ps)
+U_MIN, U_MAX, N_RUNS = 0.28, 0.78, 20          # V vs SHE: the ladder U*; V* = 4.44 + U* - DELTA_Q0 (1.07 to 1.57 V)
+DELTA_Q0 = 3.65                                 # V: <Delta phi_vac-cc>_0 of this model at zero charge
 MAX_WORKERS = N_RUNS                            # Workers share one visible GPU.
 DEVICE, DTYPE, ENABLE_CUEQ = 'cuda', 'float64', True
 CAPACITANCE, TAUPHI_FS = 0.05, 100.0            # C0 (e/V, whole cell) and tau set only the charge relaxation.
 TEMPERATURE_K, TIMESTEP_FS, FRICTION_PER_FS = 300.0, 0.5, 0.01
-EQUILIBRATION_PS, PRODUCTION_PS = 100.0, 900.0  # 1000 ps = 2e6 steps per run
+# 150 ps = 3e5 steps, about 35 h at 8500 steps/h. The charge follows V* in 2 to 3 ps, the water in about 25 ps.
+EQUILIBRATION_PS, PRODUCTION_PS = 25.0, 125.0
 SAMPLE_INTERVAL, TRAJECTORY_INTERVAL, SEED = 20, 1000, 7777
-WALL_GAP, WALL_K = 3.0, 10.0                    # A, eV/A^2: a wall above the water film; no molecule leaves it.
+WALL_GAP, WALL_K = 6.0, 10.0                    # A, eV/A^2: a wall above the water; no molecule leaves it.
 MAX_CHARGE_E = 1.0                              # Stop a run if the mean |Q| of the last ps exceeds it.
 # The share of its charge the electrode holds, (dWF/dQ)/(dV/dQ) at fixed atoms: 1 while the liquid insulates,
-# lower when the liquid takes charge. Stored in every trajectory frame; a run stops below MIN_ELECTRODE_SHARE
+# lower when the liquid takes charge. In md.csv at every trajectory frame; a run stops below MIN_ELECTRODE_SHARE
 # (0 never stops).
 MIN_ELECTRODE_SHARE = 0.0
-# Closed shells: an atom whose neutral level lies inside its own band gap keeps the electrons its bands hold in
-# the neutral cell, so the charge of the cell goes to the electrode and the liquid insulates at every voltage
-# (no dielectric breakdown). The neutral cell is the model as trained. False runs the model as trained.
-CLOSED_SHELLS = True
+# True: every insulating atom, one whose learned local density of states has no states at its neutral level (the
+# water), keeps the electrons its bands hold in the neutral cell. The charge of the cell then goes to the metallic
+# atoms, those that have states there (the electrode), and the liquid stays insulating at every voltage. The neutral
+# cell is the model as trained. False runs the model as trained.
+INSULATING_ATOM_CHARGE_CONSTRAINT = True
 SHE_ABSOLUTE_V = 4.44                           # absolute SHE potential (Trasatti, IUPAC)
 # -------------------------------------------------------------------------- #
 COLUMNS = ['step', 'time_ps', 'charge_e', 'temperature_K', 'energy_eV', 'work_function_eV', 'fermi_level_eV',
-           'vacuum_potential_V', 'dE_dQ_V', 'drop_V', 'U_SHE_V']
+           'vacuum_potential_V', 'dE_dQ_V', 'drop_V', 'U_SHE_V', 'ions', 'electrode_share']
 
 
 def jackknife(x, blocks=10):
@@ -61,12 +74,20 @@ def jackknife(x, blocks=10):
     return [float(x.mean()), float(np.sqrt((blocks-1)/blocks*((leave-leave.mean())**2).sum()))]
 
 
+def ions(atoms):
+    """The number of O that do not hold two H, every H counted on its nearest O: 0 in water."""
+    o, h = (atoms.positions[atoms.numbers == z] for z in (8, 1))
+    owner = get_distances(h, o, cell=atoms.cell, pbc=atoms.pbc)[1].argmin(axis=1)
+    return int((np.bincount(owner, minlength=len(o)) != 2).sum())
+
+
 def calculator():
     import torch
     from mace_scf.calculators.volt import MACEVoltCalculator
     torch.set_num_threads(1)
     return MACEVoltCalculator(model_path=MODEL_FILE, device=DEVICE, default_dtype=DTYPE, constant_potential=True,
-                              enable_cueq=ENABLE_CUEQ, closed_shells=CLOSED_SHELLS)
+                              enable_cueq=ENABLE_CUEQ,
+                              insulating_atom_charge_constraint=INSULATING_ATOM_CHARGE_CONSTRAINT)
 
 
 def charge_check(atoms, step, dq=2.e-3):
@@ -82,15 +103,15 @@ def charge_check(atoms, step, dq=2.e-3):
     (vm, wm), (vp, wp), _ = values
     share = (wp-wm)/(vp-vm)
     # No cell is stiffer than the empty capacitor between the sheet and the nearest atom of the electrode (not H or
-    # O), dV/dQ = d/(eps0 A). One that is has no states for its charge: with CLOSED_SHELLS, a model whose electrode
-    # atoms have closed shells.
+    # O), dV/dQ = d/(eps0 A). One that is has no states for its charge: with INSULATING_ATOM_CHARGE_CONSTRAINT, a
+    # model whose electrode atoms are insulating.
     f = atoms.get_scaled_positions(wrap=False)[~np.isin(atoms.numbers, [1, 8]), 2]
     gap = np.abs((f-atoms.info['counter_charge_fraction']+.5) % 1.-.5).min()
     empty = 180.9513*gap*atoms.cell.volume/np.linalg.norm(np.cross(atoms.cell[0], atoms.cell[1]))**2
     if (vp-vm)/(2*dq) > empty:
         raise RuntimeError(f'Stopped at step {step}: dV/dQ = {(vp-vm)/(2*dq):.1f} V/e at Q = {charge:+.3f} e, stiffer '
                            f'than the empty capacitor ({empty:.1f} V/e): the electrode has no states for its charge '
-                           '(with CLOSED_SHELLS, its atoms have closed shells)')
+                           '(with INSULATING_ATOM_CHARGE_CONSTRAINT, its atoms are insulating)')
     if share < MIN_ELECTRODE_SHARE:
         raise RuntimeError(f'Stopped at step {step}: dielectric breakdown at Q = {charge:+.3f} e, the electrode holds '
                            f'{share:.0%} of its charge (dWF/dQ = {(wp-wm)/(2*dq):.3f}, dV/dQ = {(vp-vm)/(2*dq):.3f} '
@@ -103,7 +124,9 @@ def simulate(k, voltage, directory):
     from mace_scf.md import NVTPhiLangevin
     traj_path, csv_path = directory/'md.traj', directory/'md.csv'
     resume = traj_path.exists() and len(Trajectory(traj_path)) > 0
-    atoms = read(traj_path if resume else ATOMS_FILE, index=-1)
+    frames = read(ATOMS_FILE, index=':')
+    start = frames[k % len(frames)]
+    atoms = read(traj_path, index=-1) if resume else start.copy()
     step = int(atoms.info['md_step']) if resume else 0
     info = atoms.info
 
@@ -115,22 +138,25 @@ def simulate(k, voltage, directory):
                   'counter_charge_fraction': plane('counter_charge'),
                   'dipole_correction_fraction': plane('dipole_correction'),
                   'total_charge': charge, 'counter_charge': -charge}
-    # A wall above the film: a molecule that evaporates would cross the vacuum to the back of the slab. Then FixCom:
+    # A wall above the water: a molecule that evaporates would cross the vacuum to the back of the slab. Then FixCom:
     # the thermostat noise would move the cell against the wall, the sheet and the dipole plane.
     water = np.flatnonzero(np.isin(atoms.numbers, [1, 8]))
-    wall = read(ATOMS_FILE).positions[water, 2].max()+WALL_GAP
+    wall = start.positions[water, 2].max()+WALL_GAP
     atoms.set_constraint([Hookean(a1=int(i), a2=(0., 0., 1., -wall), k=WALL_K) for i in water]+[FixCom()])
+    # One generator for the segment: the seeds [SEED, k] and [SEED, k, 0] give the same numbers, and the first
+    # thermostat step would then add the starting velocities once more.
+    rng = np.random.default_rng([SEED, k, step])
     if not atoms.get_momenta().any():
-        MaxwellBoltzmannDistribution(atoms, temperature_K=TEMPERATURE_K, rng=np.random.default_rng([SEED, k]))
+        MaxwellBoltzmannDistribution(atoms, temperature_K=TEMPERATURE_K, rng=rng)
         Stationary(atoms)
     atoms.calc = calculator()
     dyn = NVTPhiLangevin(atoms, TIMESTEP_FS*units.fs, temperature_K=TEMPERATURE_K, friction=FRICTION_PER_FS/units.fs,
-                         cell_voltage=voltage, C0=CAPACITANCE, tauphi=TAUPHI_FS*units.fs, fixcm=False,
-                         rng=np.random.default_rng([SEED, k, step]))
+                         cell_voltage=voltage, C0=CAPACITANCE, tauphi=TAUPHI_FS*units.fs, fixcm=False, rng=rng)
     dyn.nsteps = step
     kept = [line for line in csv_path.read_text().splitlines()[1:] if int(line.split(',')[0]) <= step] if resume else []
     csv_path.write_text('\n'.join([','.join(COLUMNS)]+kept)+'\n')
-    print(f'run {k}: V* = {voltage:.4f} V from MD step {step}', flush=True)
+    print(f'run {k}: frame {k % len(frames)} of {ATOMS_FILE}, V* = {voltage:.4f} V, wall at {wall:.2f} A, from MD step '
+          f'{step}', flush=True)
     with ExitStack() as stack:
         stream = stack.enter_context(csv_path.open('a', buffering=1))
         trajectory = stack.enter_context(Trajectory(traj_path, 'a'))
@@ -148,15 +174,17 @@ def simulate(k, voltage, directory):
                 raise RuntimeError(f'Stopped at step {n}: <Q> = {np.mean(recent):+.3f} e over the last ps exceeds '
                                    'MAX_CHARGE_E')
             phi, v = float(r['work_function']), float(r['cell_voltage'])
-            stream.write(','.join(f'{x:.10g}' for x in (
-                n, n*TIMESTEP_FS/1000., q, atoms.get_temperature(), float(r['energy']), phi,
-                float(r['fermi_level']), float(r['vacuum_potential']), v, phi-v, phi-SHE_ABSOLUTE_V))+'\n')
+            row = [n, n*TIMESTEP_FS/1000., q, atoms.get_temperature(), float(r['energy']), phi,
+                   float(r['fermi_level']), float(r['vacuum_potential']), v, phi-v, phi-SHE_ABSOLUTE_V, ions(atoms)]
+            share = float('nan')
             if n % TRAJECTORY_INTERVAL == 0:
-                atoms.info.update(md_step=n, electrode_share=charge_check(atoms, n))
+                share = charge_check(atoms, n)
+                atoms.info.update(md_step=n, electrode_share=share)
                 held = atoms.constraints
                 atoms.constraints = []          # frames without the wall and FixCom
                 trajectory.write(atoms)
                 atoms.constraints = held
+            stream.write(','.join(f'{x:.10g}' for x in row+[share])+'\n')
 
         dyn.attach(record, interval=SAMPLE_INTERVAL)
         record()
@@ -185,7 +213,7 @@ def run_one(k, voltage, directory):
 
 
 def summary(root, runs):
-    atoms = read(ATOMS_FILE)
+    atoms = read(ATOMS_FILE, index=0)
     kT, uc = units.kB*TEMPERATURE_K, 1602.176634/np.linalg.norm(np.cross(atoms.cell[0], atoms.cell[1]))
     rows = []
     for run in runs:
@@ -196,24 +224,54 @@ def summary(root, runs):
         d = d[d['time_ps'] > EQUILIBRATION_PS]
         if len(d) < 20:
             continue
-        q, u = jackknife(d['charge_e']), jackknife(d['U_SHE_V'])
-        rows.append(dict(run, samples=len(d), charge_e=q, U_SHE_V=u, capacitance_e_per_V=float(d['charge_e'].var()/kT),
-                         dE_dQ_minus_target_V=float(d['dE_dQ_V'].mean()-run['V_target_V'])))
-        print(f'U* = {run["U_target_V"]:+.4f} V (V* = {run["V_target_V"]:.4f} V), {len(d)} samples: <Q> = '
-              f'{q[0]:+.4f} +- {q[1]:.4f} e ({q[0]*uc:+.2f} microC/cm2), <U> = {u[0]:+.4f} +- {u[1]:.4f} V, '
-              f'<dE/dQ> - V* = {rows[-1]["dE_dQ_minus_target_V"]:+.4f} V, var(Q)/kT = '
-              f'{rows[-1]["capacitance_e_per_V"]:.3f} e/V = {rows[-1]["capacitance_e_per_V"]*uc:.1f} microF/cm2',
-              flush=True)
+        q, u, drop = (jackknife(d[name]) for name in ('charge_e', 'U_SHE_V', 'drop_V'))
+        share = d['electrode_share'][np.isfinite(d['electrode_share'])]
+        rows.append(dict(run, samples=len(d), charge_e=q, U_SHE_V=u, drop_V=drop,
+                         capacitance_e_per_V=float(d['charge_e'].var()/kT),
+                         dU_dV=float(np.cov(d['U_SHE_V'], d['charge_e'])[0, 1]/kT),
+                         dE_dQ_minus_target_V=float(d['dE_dQ_V'].mean()-run['V_target_V']),
+                         electrode_share=[float(share.mean()), float(share.min())] if len(share) else None,
+                         samples_with_ions=float((d['ions'] > 0).mean())))
+        print(f'V* = {run["V_target_V"]:.4f} V (U* = {run["U_target_V"]:+.4f} V), {len(d)} samples: <Q> = '
+              f'{q[0]:+.4f} +- {q[1]:.4f} e ({q[0]*uc:+.2f} microC/cm2), <U> = {u[0]:+.4f} +- {u[1]:.4f} V vs SHE, '
+              f'<Delta phi_vac-cc> = {drop[0]:.4f} V, <dE/dQ> - V* = {rows[-1]["dE_dQ_minus_target_V"]:+.4f} V, '
+              f'var(Q)/kT = {rows[-1]["capacitance_e_per_V"]:.3f} e/V = {rows[-1]["capacitance_e_per_V"]*uc:.1f} '
+              f'microF/cm2, cov(U, Q)/kT = {rows[-1]["dU_dV"]:+.3f}, ions in {rows[-1]["samples_with_ions"]:.2%} of '
+              'the samples'
+              + (f', electrode share {share.mean():.2f} (min {share.min():.2f})' if len(share) else ''), flush=True)
     result = dict(DELTA_Q0_V=DELTA_Q0, runs=rows)
     if len(rows) >= 4:
-        x = np.array([r['U_target_V'] for r in rows])
-        y, s = np.array([r['charge_e'] for r in rows]).T
-        (c, a), cov = np.polyfit(x, y, 1, w=1/np.maximum(s, 1e-6), cov='unscaled')
-        pzc = -a/c
-        error = np.sqrt(cov[1, 1]/c**2+a**2*cov[0, 0]/c**4-2*a*cov[0, 1]/c**3)
-        result.update(U_PZC_SHE_V=[float(pzc), float(error)], capacitance_e_per_V=[float(c), float(np.sqrt(cov[0, 0]))])
-        print(f'Fit <Q> = C (U* - U_PZC) over {len(rows)} runs: U_PZC = {pzc:.4f} +- {error:.4f} V vs SHE, '
-              f'C = {c:.3f} e/V = {c*uc:.1f} microF/cm2', flush=True)
+        v = np.array([r['V_target_V'] for r in rows])
+        q, u = (np.array([r[name][0] for r in rows]) for name in ('charge_e', 'U_SHE_V'))
+        (c, a), cov = np.polyfit(v, q, 1, cov=True)              # <Q> = C_cc (V* - V_0)
+        v0 = -a/c
+        v0_error = np.sqrt(cov[1, 1]/c**2+a**2*cov[0, 0]/c**4-2*a*cov[0, 1]/c**3)
+        (s, pzc), cov_u = np.polyfit(q, u, 1, cov=True)          # <U> = U_PZC + <Q>/C
+        s_error = np.sqrt(cov_u[0, 0])
+        # Inside the runs: d<Q>/dV* = var(Q)/kT and d<U>/dV* = cov(U, Q)/kT, so C = var(Q)/cov(U, Q).
+        dq, du = (np.array([r[name] for r in rows]) for name in ('capacitance_e_per_V', 'dU_dV'))
+        dq_error, du_error = (x.std(ddof=1)/np.sqrt(len(x)) for x in (dq, du))
+        c_in = dq.mean()/du.mean()
+        c_in_error = abs(c_in)*np.hypot(dq_error/dq.mean(), du_error/du.mean())
+        result.update(capacitance_to_sheet_e_per_V=[float(c), float(np.sqrt(cov[0, 0]))],
+                      zero_charge_voltage_V=[float(v0), float(v0_error)],
+                      U_PZC_SHE_V=[float(pzc), float(np.sqrt(cov_u[1, 1]))], dU_dQ_V_per_e=[float(s), float(s_error)],
+                      capacitance_e_per_V=float(1/s), capacitance_microF_per_cm2=float(uc/s),
+                      dQ_dV_from_fluctuations_e_per_V=[float(dq.mean()), float(dq_error)],
+                      dU_dV_from_fluctuations=[float(du.mean()), float(du_error)],
+                      capacitance_from_fluctuations_microF_per_cm2=[float(c_in*uc), float(c_in_error*uc)])
+        bounds = f'{uc/(s+s_error):.1f} to {uc/(s-s_error):.1f}' if s > s_error else f'above {uc/(s+s_error):.1f}'
+        print(f'Over {len(rows)} runs, <Q> from {q.min():+.3f} to {q.max():+.3f} e (errors from the scatter of the '
+              'runs about each line):\n'
+              f'  <Q> = C_cc (V* - V_0): C_cc = {c:.3f} +- {np.sqrt(cov[0, 0]):.3f} e/V = {c*uc:.1f} microF/cm2 to '
+              f'the sheet, V_0 = {v0:.4f} +- {v0_error:.4f} V\n'
+              f'  <U> = U_PZC + <Q>/C: U_PZC = {pzc:.4f} +- {np.sqrt(cov_u[1, 1]):.4f} V vs SHE, d<U>/d<Q> = {s:.3f} '
+              f'+- {s_error:.3f} V/e, C = {1/s:.3f} e/V = {uc/s:.1f} microF/cm2 (one sigma: {bounds})\n'
+              f'  inside the runs: var(Q)/kT = {dq.mean():.3f} +- {dq_error:.3f} e/V = {dq.mean()*uc:.1f} microF/cm2 '
+              f'to the sheet, cov(U, Q)/kT = {du.mean():+.3f} +- {du_error:.3f}, C = var(Q)/cov(U, Q) = {c_in:.3f} +- '
+              f'{c_in_error:.3f} e/V = {c_in*uc:.1f} +- {c_in_error*uc:.1f} microF/cm2\n'
+              f'  <Delta phi_vac-cc> at zero charge: {pzc+SHE_ABSOLUTE_V-v0:.4f} V (the DELTA_Q0 of this model)',
+              flush=True)
     (root/'summary.json').write_text(json.dumps(result, indent=1))
 
 

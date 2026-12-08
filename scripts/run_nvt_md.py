@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """Fixed zero charge MD of Pt(111) in water with MACE-VOLT: N_RUNS replicas from ATOMS_FILE, in parallel.
 
-The replicas share the structure and every condition; only the random seed differs (the Langevin noise, and the
-initial velocities when ATOMS_FILE has none), so they are independent samples of one ensemble. The electrode and the
-counter charge sheet carry no charge, so the sheet does not act on the atoms. Its plane, 6 A above the top Pt layer as
-stored in the structure file, only marks where the model averages the potential, <phi>_cc. Every sample records
+Replica k starts from frame k of ATOMS_FILE (modulo its length) with its own random seed (the Langevin noise, and the
+initial velocities when the frame has none); every condition is shared, so the replicas are independent samples of
+one ensemble. The electrode and the counter charge sheet carry no charge, so the sheet does not act on the atoms. Its
+plane, 6 A above the top Pt layer as stored in the structure file, only marks where the model averages the potential,
+<phi>_cc. Every sample records
     the work function        Phi = e phi_vac - mu      (to the field free vacuum above the water),
     the voltage              dE/dQ = e<phi>_cc - mu    (from the electrode to the sheet plane),
     the drop                 Delta phi_vac-cc = (Phi - dE/dQ)/e,
     the electrode potential  U = Phi/e - 4.44 V vs SHE.
-A wall WALL_GAP above the water of ATOMS_FILE keeps every molecule in the film.
+and ions, the number of O that do not hold two H (0 while all of it is water).
+A wall WALL_GAP above the water of the start frame keeps every molecule in the water.
 Replica k writes OUTPUT_ROOT/run_k/md.csv and md.traj; a later start continues every replica from its own md.traj.
 At the end: <U>_0 (the PZC of this ensemble), <dE/dQ>_0 and <Delta phi_vac-cc>_0 per replica and over all replicas,
-with the error of the pooled mean from the scatter of the replica means, in OUTPUT_ROOT/summary.json.
+with the error of the pooled mean from the scatter of the replica means, in OUTPUT_ROOT/summary.json. <dE/dQ>_0 and
+<Delta phi_vac-cc>_0 are the zero charge voltage and the DELTA_Q0 of run_nvtphi_md.py.
 """
 import json
 import multiprocessing as mp
@@ -26,24 +29,27 @@ for _name in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
 import numpy as np
 from ase import units
 from ase.constraints import FixCom, Hookean
+from ase.geometry import get_distances
 from ase.io import read
 from ase.io.trajectory import Trajectory
 
 # ------------------------------ user settings ------------------------------ #
-MODEL_FILE = '/fs/cephfs/data/qm_inorganics/shuang/electrocatalysis/Pt_111/ml_training/final_training_3/models/fit_0_stage4.model'
-ATOMS_FILE = 'PtOH_111_md_init.xyz'
+MODEL_FILE = 'fit_0_stage4_Pt.model'
+ATOMS_FILE = 'PtOH_111_md_start.xyz'              # MD frames of the DFT set; replica k starts from frame k
 OUTPUT_ROOT = 'nvt_md'
-N_RUNS = 10
+N_RUNS = 20
 MAX_WORKERS = N_RUNS                               # Workers share one visible GPU.
 DEVICE, DTYPE, ENABLE_CUEQ = 'cuda', 'float64', True
 TEMPERATURE_K, TIMESTEP_FS, FRICTION_PER_FS = 300.0, 0.5, 0.01
-EQUILIBRATION_PS, PRODUCTION_PS = 100.0, 900.0    # 1000 ps = 2e6 steps; the contact layer settles in ~50 ps
+# 150 ps = 3e5 steps, about 35 h at 8500 steps/h. The water needs about 25 ps from an equilibrated frame (50 ps from
+# a built one). <U>_0 fluctuates by 0.9 V with a memory of 0.9 ps: N_RUNS x PRODUCTION_PS = 2.5 ns gives 0.02 V.
+EQUILIBRATION_PS, PRODUCTION_PS = 25.0, 125.0
 SAMPLE_INTERVAL, TRAJECTORY_INTERVAL, SEED = 20, 1000, 7777
-WALL_GAP, WALL_K = 3.0, 10.0                    # A, eV/A^2: a wall above the water film; no molecule leaves it.
+WALL_GAP, WALL_K = 6.0, 10.0                       # A, eV/A^2: a wall above the water; no molecule leaves it.
 SHE_ABSOLUTE_V = 4.44                              # absolute SHE potential (Trasatti, IUPAC)
 # -------------------------------------------------------------------------- #
 COLUMNS = ['step', 'time_ps', 'charge_e', 'temperature_K', 'energy_eV', 'work_function_eV', 'fermi_level_eV',
-           'vacuum_potential_V', 'dE_dQ_V', 'drop_V', 'U_SHE_V']
+           'vacuum_potential_V', 'dE_dQ_V', 'drop_V', 'U_SHE_V', 'ions']
 AVERAGED = ('U_SHE_V', 'dE_dQ_V', 'drop_V', 'work_function_eV', 'temperature_K')
 
 
@@ -52,6 +58,13 @@ def jackknife(x, blocks=10):
     parts = np.array_split(np.arange(len(x)), blocks)
     leave = np.array([np.delete(x, part).mean() for part in parts])
     return [float(x.mean()), float(np.sqrt((blocks-1)/blocks*((leave-leave.mean())**2).sum()))]
+
+
+def ions(atoms):
+    """The number of O that do not hold two H, every H counted on its nearest O: 0 in water."""
+    o, h = (atoms.positions[atoms.numbers == z] for z in (8, 1))
+    owner = get_distances(h, o, cell=atoms.cell, pbc=atoms.pbc)[1].argmin(axis=1)
+    return int((np.bincount(owner, minlength=len(o)) != 2).sum())
 
 
 def calculator():
@@ -67,7 +80,9 @@ def simulate(k, directory):
     from ase.md.velocitydistribution import MaxwellBoltzmannDistribution, Stationary
     traj_path, csv_path = directory/'md.traj', directory/'md.csv'
     resume = traj_path.exists() and len(Trajectory(traj_path)) > 0
-    atoms = read(traj_path if resume else ATOMS_FILE, index=-1)
+    frames = read(ATOMS_FILE, index=':')
+    start = frames[k % len(frames)]
+    atoms = read(traj_path, index=-1) if resume else start.copy()
     step = int(atoms.info['md_step']) if resume else 0
     info = atoms.info
 
@@ -79,21 +94,25 @@ def simulate(k, directory):
                   'counter_charge_fraction': plane('counter_charge'),
                   'dipole_correction_fraction': plane('dipole_correction'),
                   'total_charge': charge, 'counter_charge': -charge}
-    # A wall above the film: a molecule that evaporates would cross the vacuum to the back of the slab. Then FixCom:
+    # A wall above the water: a molecule that evaporates would cross the vacuum to the back of the slab. Then FixCom:
     # the thermostat noise would move the cell against the wall, the sheet and the dipole plane.
     water = np.flatnonzero(np.isin(atoms.numbers, [1, 8]))
-    wall = read(ATOMS_FILE).positions[water, 2].max()+WALL_GAP
+    wall = start.positions[water, 2].max()+WALL_GAP
     atoms.set_constraint([Hookean(a1=int(i), a2=(0., 0., 1., -wall), k=WALL_K) for i in water]+[FixCom()])
+    # One generator for the segment: the seeds [SEED, k] and [SEED, k, 0] give the same numbers, and the first
+    # thermostat step would then add the starting velocities once more.
+    rng = np.random.default_rng([SEED, k, step])
     if not atoms.get_momenta().any():
-        MaxwellBoltzmannDistribution(atoms, temperature_K=TEMPERATURE_K, rng=np.random.default_rng([SEED, k]))
+        MaxwellBoltzmannDistribution(atoms, temperature_K=TEMPERATURE_K, rng=rng)
         Stationary(atoms)
     atoms.calc = calculator()
     dyn = Langevin(atoms, TIMESTEP_FS*units.fs, temperature_K=TEMPERATURE_K, friction=FRICTION_PER_FS/units.fs,
-                   fixcm=False, rng=np.random.default_rng([SEED, k, step]))
+                   fixcm=False, rng=rng)
     dyn.nsteps = step
     kept = [line for line in csv_path.read_text().splitlines()[1:] if int(line.split(',')[0]) <= step] if resume else []
     csv_path.write_text('\n'.join([','.join(COLUMNS)]+kept)+'\n')
-    print(f'replica {k}: Q = {charge} e from MD step {step}', flush=True)
+    print(f'replica {k}: frame {k % len(frames)} of {ATOMS_FILE}, Q = {charge} e, wall at {wall:.2f} A, from MD step '
+          f'{step}', flush=True)
     with ExitStack() as stack:
         stream = stack.enter_context(csv_path.open('a', buffering=1))
         trajectory = stack.enter_context(Trajectory(traj_path, 'a'))
@@ -108,7 +127,7 @@ def simulate(k, directory):
             phi, v = float(r['work_function']), float(r['cell_voltage'])
             stream.write(','.join(f'{x:.10g}' for x in (
                 n, n*TIMESTEP_FS/1000., charge, atoms.get_temperature(), float(r['energy']), phi,
-                float(r['fermi_level']), float(r['vacuum_potential']), v, phi-v, phi-SHE_ABSOLUTE_V))+'\n')
+                float(r['fermi_level']), float(r['vacuum_potential']), v, phi-v, phi-SHE_ABSOLUTE_V, ions(atoms)))+'\n')
             if n % TRAJECTORY_INTERVAL == 0:
                 atoms.info['md_step'] = n
                 held = atoms.constraints
@@ -153,10 +172,12 @@ def summary(root):
         d = d[d['time_ps'] > EQUILIBRATION_PS]
         if len(d) < 20:
             continue
-        rows.append(dict(replica=k, samples=len(d), **{name: jackknife(d[name]) for name in AVERAGED}))
+        rows.append(dict(replica=k, samples=len(d), samples_with_ions=float((d['ions'] > 0).mean()),
+                         **{name: jackknife(d[name]) for name in AVERAGED}))
         print(f'replica {k}, {len(d)} samples: <U>_0 = {rows[-1]["U_SHE_V"][0]:.4f} +- {rows[-1]["U_SHE_V"][1]:.4f} V '
               f'vs SHE, <dE/dQ>_0 = {rows[-1]["dE_dQ_V"][0]:.4f} +- {rows[-1]["dE_dQ_V"][1]:.4f} V, '
-              f'<Delta phi_vac-cc>_0 = {rows[-1]["drop_V"][0]:.4f} +- {rows[-1]["drop_V"][1]:.4f} V', flush=True)
+              f'<Delta phi_vac-cc>_0 = {rows[-1]["drop_V"][0]:.4f} +- {rows[-1]["drop_V"][1]:.4f} V, ions in '
+              f'{rows[-1]["samples_with_ions"]:.2%} of the samples', flush=True)
     result = dict(replicas=rows)
     if len(rows) >= 2:
         for name in AVERAGED:

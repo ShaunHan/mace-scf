@@ -14,13 +14,13 @@ for _name in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
 import numpy as np
 from ase import units
 from ase.constraints import FixAtoms, FixConstraint, Hookean
+from ase.geometry import get_distances
 from ase.io import read
 from ase.io.trajectory import Trajectory
-from ase.md.velocitydistribution import MaxwellBoltzmannDistribution
 
 # ------------------------------ user settings ------------------------------ #
-ATOMS_FILE = 'IrO2OH_110_oer_init_0_49.xyz'
-MODEL_FILE = 'fit_0_best_wf_final.model'
+ATOMS_FILE = 'IrO2OH_110_OER_mdstart_0_49.xyz'
+MODEL_FILE = 'fit_0_stage4_IrO2.model'
 OUTPUT_ROOT = 'nvtphi_umbrella'
 RUN_INDEXES = list(range(0, 10))                # Frames of ATOMS_FILE to run.
 OXYGEN_PAIRS = {}                               # Optional {index: (O_id, O_id)}, zero-based; else the frame's
@@ -34,15 +34,15 @@ TARGET_U_SHE = 1.60                             # V vs SHE; sets V* = 4.44 + U* 
 # sigma of the sheet in A.
 DIPOLE_CORRECTION_FRACTION, COUNTER_CHARGE_FRACTION, COUNTER_CHARGE_WIDTH = None, None, 1.0
 CAPACITANCE, TAUPHI_FS = 0.05, 100.0            # C0 (e/V, whole cell) and tau set only the charge relaxation.
-FIXED_DEPTH, WALL_GAP, WALL_K = 6.5, 3.0, 10.0  # A, A, eV/A^2.
+FIXED_DEPTH, WALL_GAP, WALL_K = 6.5, 6.0, 10.0  # A, A, eV/A^2.
 O2_BOND, PAIR_CUTOFF = 1.60, 3.50               # A: an existing O2; adsorbate O to free O.
-R_MIN, R_MAX, WINDOW_SPACING = 1.20, 3.50, 0.10  # A: one grid of umbrella centers.
-UMBRELLA_K = 20.0                               # eV/A^2: thermal width 0.036 A at 300 K.
+R_MIN, R_MAX, WINDOW_SPACING = 1.20, 3.50, 0.05  # A: one grid of umbrella centers.
+UMBRELLA_K = 20.0                               # eV/A^2: thermal width 0.036 A at 300 K, so neighbours share half.
 RELAX_STEPS, ALIGN_STEPS = 4000, 80000          # 2 ps at Q = 0, then 40 ps at constant potential averaging <Delta>.
 # <Delta> in V. None: each run measures its own over ALIGN_STEPS, then holds V* fixed. A number skips the alignment
 # and gives every run the same V*.
 SHE_OFFSET = None
-EQUIL_STEPS, SAMPLE_STEPS = 2000, 8000          # 1 ps + 4 ps per window: 164 to 171 ps per run.
+EQUIL_STEPS, SAMPLE_STEPS = 800, 4000           # 0.4 ps + 2 ps per window, 47 windows: 155 to 165 ps per run.
 TEMPERATURE_K, TIMESTEP_FS, FRICTION_PER_FS = 300.0, 0.5, 0.01
 LOGINTERVAL, TRAJECTORY_INTERVAL, SEED = 20, 400, 7777   # 10 fs records, 0.2 ps frames (the restart points).
 # Stops for an instability only. Q is the charge of the cell: the electrode's own plus 1 e for every proton the
@@ -52,15 +52,16 @@ MAX_CHARGE_E, MAX_TEMPERATURE_K, MAX_FORCE_EV_A = 3.0, 1000.0, 100.0
 # lower when the liquid takes charge. Stored in charge_response.json and in every trajectory frame; a run stops
 # below MIN_ELECTRODE_SHARE (0 never stops).
 MIN_ELECTRODE_SHARE = 0.0
-# Closed shells: an atom whose neutral level lies inside its own band gap keeps the electrons its bands hold in
-# the neutral cell, so the charge of the cell goes to the electrode and the liquid insulates at every voltage
-# (no dielectric breakdown). The neutral cell is the model as trained. False runs the model as trained.
-CLOSED_SHELLS = True
+# True: every insulating atom, one whose learned local density of states has no states at its neutral level (the
+# water), keeps the electrons its bands hold in the neutral cell. The charge of the cell then goes to the metallic
+# atoms, those that have states there (the electrode), and the liquid stays insulating at every voltage. The neutral
+# cell is the model as trained. False runs the model as trained.
+INSULATING_ATOM_CHARGE_CONSTRAINT = True
 # -------------------------------------------------------------------------- #
 PHYSICAL = ('TARGET_U_SHE DIPOLE_CORRECTION_FRACTION COUNTER_CHARGE_FRACTION COUNTER_CHARGE_WIDTH CAPACITANCE '
             'TAUPHI_FS FIXED_DEPTH WALL_GAP WALL_K O2_BOND PAIR_CUTOFF R_MIN R_MAX WINDOW_SPACING UMBRELLA_K '
             'RELAX_STEPS ALIGN_STEPS SHE_OFFSET EQUIL_STEPS SAMPLE_STEPS TEMPERATURE_K TIMESTEP_FS '
-            'FRICTION_PER_FS LOGINTERVAL SEED CLOSED_SHELLS').split()
+            'FRICTION_PER_FS LOGINTERVAL SEED INSULATING_ATOM_CHARGE_CONSTRAINT').split()
 
 
 def plain(value):
@@ -123,6 +124,17 @@ def continuous(source):
     g = (f-cut) % 1.+cut
     atoms.positions += (g+np.rint(np.mean(f-g))-f)[:, None]*atoms.cell[axis]
     return atoms
+
+
+def protons(atoms):
+    """The H3O+ and the OH- in the water (every H counted on its nearest O; an O of the water holds two), and the H
+    on the O of the surface: O bound to Ir, and O bonded to one of those."""
+    o, h, ir = (atoms.positions[atoms.numbers == z] for z in (8, 1, 77))
+    count = np.bincount(get_distances(h, o, cell=atoms.cell, pbc=atoms.pbc)[1].argmin(axis=1), minlength=len(o))
+    surface = (get_distances(o, ir, cell=atoms.cell, pbc=atoms.pbc)[1] < 2.6).any(axis=1)
+    surface |= (get_distances(o, o[surface], cell=atoms.cell, pbc=atoms.pbc)[1] < O2_BOND).any(axis=1)
+    excess = count[~surface]-2
+    return int(excess.clip(min=0).sum()), int((-excess).clip(min=0).sum()), int(count[surface].sum())
 
 
 def environment(atoms, oxygen):
@@ -231,7 +243,8 @@ def make_calculator(model_file):
     from mace_scf.calculators.volt import MACEVoltCalculator
     torch.set_num_threads(1)
     return MACEVoltCalculator(model_path=model_file, device=DEVICE, default_dtype='float64', constant_potential=True,
-                              enable_cueq=ENABLE_CUEQ, closed_shells=CLOSED_SHELLS)
+                              enable_cueq=ENABLE_CUEQ,
+                              insulating_atom_charge_constraint=INSULATING_ATOM_CHARGE_CONSTRAINT)
 
 
 def charge_check(atoms, dq=2.e-3):
@@ -250,16 +263,16 @@ def charge_check(atoms, dq=2.e-3):
                   dV_dQ_V_per_e=(vp-vm)/(2*dq), dWF_dQ_V_per_e=(wp-wm)/(2*dq))
     result['electrode_share'] = result['dWF_dQ_V_per_e']/result['dV_dQ_V_per_e']
     # No cell is stiffer than the empty capacitor between the sheet and the nearest atom of the electrode (not H or
-    # O), dV/dQ = d/(eps0 A). One that is has no states for its charge: with CLOSED_SHELLS, a model whose electrode
-    # atoms have closed shells.
+    # O), dV/dQ = d/(eps0 A). One that is has no states for its charge: with INSULATING_ATOM_CHARGE_CONSTRAINT, a
+    # model whose electrode atoms are insulating.
     axis, _, length = open_axis(atoms)
     f = atoms.get_scaled_positions(wrap=False)[~np.isin(atoms.numbers, [1, 8]), axis]
     gap = np.abs((f-atoms.info['counter_charge_fraction']+.5) % 1.-.5).min()*length
     result['empty_capacitor_V_per_e'] = float(180.9513*gap*length/atoms.cell.volume)
     if result['dV_dQ_V_per_e'] > result['empty_capacitor_V_per_e']:
         raise RuntimeError(f'The cell is stiffer than its empty capacitor at Q = {charge:+.3f} e: the electrode has '
-                           'no states for its charge (with CLOSED_SHELLS, its atoms have closed shells); '
-                           f'{result}')
+                           'no states for its charge (with INSULATING_ATOM_CHARGE_CONSTRAINT, its atoms are '
+                           f'insulating); {result}')
     if result['electrode_share'] < MIN_ELECTRODE_SHARE:
         raise RuntimeError(f'Dielectric breakdown at Q = {charge:+.3f} e: the electrode holds '
                            f'{result["electrode_share"]:.0%} of its charge and the liquid takes the rest; {result}')
@@ -318,7 +331,8 @@ def simulate(source, index, replica, model_file, model_sha, directory):
     atoms.set_constraint([bias, FixAtoms(indices=fixed)]+walls)
     atoms.calc = make_calculator(model_file)
     if state is None:
-        MaxwellBoltzmannDistribution(atoms, temperature_K=TEMPERATURE_K, force_temp=True, rng=rng)
+        # The run starts cold and the thermostat heats it during the relax: a frame that is not from this model
+        # releases energy in its first 0.1 ps, on top of thermal velocities up to 500 K.
         response = charge_check(atoms)   # at Q = 0: dE/dQ must equal the cell voltage, and dV/dQ be positive
         if abs(response['dE_dQ_fd_V']-response['cell_voltage_V']) > 5.e-3 or response['dV_dQ_V_per_e'] <= 0.:
             raise RuntimeError(f'Charge response fails: {response}')
@@ -353,22 +367,26 @@ def simulate(source, index, replica, model_file, model_sha, directory):
                 raise RuntimeError(f'Stopped at step {dyn.nsteps}: T = {temperature:.0f} K, <Q> = {mean_charge:+.3f} e '
                                    'over the last ps or a force is out of range; inspect the last records')
             _, umbrella, distance = bias.evaluate(atoms)
+            h3o, oh, surface = protons(atoms)
             row = dict(step=dyn.nsteps, time_fs=dyn.nsteps*TIMESTEP_FS, stage=stage['stage'], window=stage['window'],
                        center_A=bias.center, distance_A=distance, bias_eV=umbrella, energy_model_eV=energy,
                        temperature_K=temperature, charge_e=charge, cell_voltage_V=float(r['cell_voltage']),
                        target_cell_voltage_V=dyn.target_cell_voltage, wf_eV=float(r['work_function']),
                        U_SHE_V=float(r['electrode_potential_she']), delta_V=float(r['she_offset']),
-                       mean_delta_V=dyn.mean_offset, aligned=int(dyn.aligned))
+                       mean_delta_V=dyn.mean_offset, aligned=int(dyn.aligned), water_H3O=h3o, water_OH=oh,
+                       surface_H=surface)
             for j, oxygen in enumerate(pair, 1):
                 row.update({f'O{j}_{key}': value for key, value in environment(atoms, oxygen).items()})
+            # At every trajectory frame: the share of its charge the electrode holds, and dV/dQ at fixed atoms.
+            response = {} if dyn.nsteps % TRAJECTORY_INTERVAL else charge_check(atoms)
+            row.update({key: response.get(key, '') for key in ('electrode_share', 'dV_dQ_V_per_e')})
             if writer is None:
                 writer = csv.DictWriter(stream, fieldnames=list(row))
                 if stream.tell() == 0:
                     writer.writeheader()
             writer.writerow(row)
-            if dyn.nsteps % TRAJECTORY_INTERVAL:
+            if not response:
                 return
-            response = charge_check(atoms)
             frame = atoms.copy()
             frame.set_constraint([])
             frame.info.update(electrode_share=response['electrode_share'], dV_dQ_V_per_e=response['dV_dQ_V_per_e'])
