@@ -22,14 +22,11 @@ def build_potential_response(args, model_config, train_loader, atomic_energies):
     if args.foundation_model:
         foundation = torch.load(args.foundation_model, map_location='cpu', weights_only=False)
         foundation = foundation.to(dtype=torch.get_default_dtype())
-        if abs(float(foundation.r_max)-float(args.r_max)) > 1.e-8:
-            raise ValueError('r_max must be the r_max of the foundation model')
         if len(getattr(foundation, 'heads', ['Default'])) != 1:
             select_head(foundation, args.foundation_head)
         model_config.update(hidden_irreps=o3.Irreps(str(foundation.products[0].linear.irreps_out)),
                             num_interactions=len(foundation.interactions))
-        # A foundation model of plain MACE (MACE-MP, MATPES, OMAT) keeps scalars alone in its last layer: the
-        # response reads its vectors from the layers that have them.
+        # a foundation of plain MACE keeps scalars alone in its last layer
         vector_layers = sum(o3.Irrep('1o') in [ir for _, ir in o3.Irreps(str(product.linear.irreps_out))]
                             for product in foundation.products)
         mean, std = 0., 1.
@@ -47,7 +44,7 @@ def build_potential_response(args, model_config, train_loader, atomic_energies):
         max_l=args.atomic_multipoles_max_l,
         kspace_cutoff_factor=args.kspace_cutoff_factor,
         fermi_level_offset=args.fermi_level_offset,
-        # A magnetization density label in the info_keys makes the model one of spin-polarized data.
+        # a magnetization density label makes the model spin-polarized
         spin_polarized=any('fourier_magnetization_density' in head.get('info_keys', {})
                            for head in args.heads.values()),
         vector_layers=vector_layers,
@@ -55,8 +52,7 @@ def build_potential_response(args, model_config, train_loader, atomic_energies):
     if foundation is not None:
         adopt_foundation(model, foundation)
     if args.enable_cueq:
-        # Before the passes over training frames below: their forces would hold the tensor products of e3nn on every
-        # edge, far more memory than the fused convolution with which the model trains.
+        # before the passes over the training frames below, which need less memory with it
         accelerate_backbone(model, args.device)
     initialize_potential_response(model, args, train_loader, args.device)
     if foundation is not None:
@@ -68,8 +64,7 @@ def build_potential_response(args, model_config, train_loader, atomic_energies):
 
 
 def select_head(foundation, name):
-    """The head foundation_head of a foundation model with several heads (MACE-MH): its energy zeros, scale and
-    shift, and its part of the readouts, cut as in MACE's remove_pt_head."""
+    """Keeps the head name of a foundation model with several heads, as MACE's remove_pt_head."""
     heads = list(foundation.heads)
     if name not in heads:
         raise ValueError(f'foundation_head must be one of {heads}')
@@ -114,14 +109,14 @@ def adopt_foundation(model, foundation):
     if model.pair_repulsion:
         model.pair_repulsion_fn = deepcopy(foundation.pair_repulsion_fn).to(device)
     model.read_layers()
-    logging.info(f'Foundation backbone and energy readouts adopted, {len(source)} elements'
-                 + (', with its pair repulsion' if model.pair_repulsion else ''))
+    logging.info(f'Foundation backbone and energy readouts adopted, {len(source)} elements, hidden irreps '
+                 f'{model.products[0].linear.irreps_out}, {len(model.interactions)} layers, r_max '
+                 f'{float(foundation.r_max):g} A' + (', with its pair repulsion' if model.pair_repulsion else ''))
 
 
 def starting_errors(model, loader, device, forces=False):
-    """The model on 64 evenly spaced training frames: the least squares fit of energy zeros by element to its
-    energy errors per atom, with the weights of the energy loss, those errors (eV) before and after the fit, and
-    with forces the squared force errors of all atoms (eV/A)."""
+    """Energy zeros by element fitted to the energy errors per atom of 64 training frames, the errors before and
+    after the fit, and the squared force errors."""
     fractions, residuals, weights, squares = [], [], [], []
     dataset = loader.dataset
     panel = torch.linspace(0, len(dataset)-1, min(len(dataset), 64)).round().long().unique().tolist()
@@ -144,15 +139,8 @@ def starting_errors(model, loader, device, forces=False):
 
 
 def start_energy_readouts(model, loader, args):
-    """Whether a finetune starts from the energy readouts of its foundation or from none.
-
-    The readouts of a foundation belong to its own electrostatics and reference calculations. Where they describe
-    the data they are a head start. Where they do not (a foundation of molecules on dense crystals), the energies
-    start tens of eV per atom off, and training repairs that only where its frames are. Both starts are measured
-    on the frames of starting_errors, the energy zeros fitted for each: the energy per atom and force terms of the
-    first training stage, with the readouts as adopted and with the last layer of each at zero, which leaves the
-    energy zeros and the electrostatics. The start with the smaller loss is kept.
-    """
+    """Keeps the energy readouts of the foundation, or their last layers at zero, whichever starts with the smaller
+    energy and force loss of the first stage."""
     terms = args.train_schedule[0]['loss']
     energy_weight, forces_weight = (float(terms.get(key, {'weight': 0.})['weight'])
                                     for key in ('energy_per_atom', 'forces'))
@@ -179,9 +167,7 @@ def start_energy_readouts(model, loader, args):
 
 @torch.no_grad()
 def condition_energy(model, loader, device):
-    """Starting energy zeros by element: the least squares fit of the energies per atom of 64 evenly spaced
-    training frames, with the weights of the energy loss. The model trains them further.
-    """
+    """Starting energy zeros by element, fitted to the energies per atom of 64 training frames."""
     delta, before, after, _ = starting_errors(model, loader, device)
     model.atomic_energies_fn.atomic_energies.add_(delta.to(device).reshape_as(model.atomic_energies_fn.atomic_energies))
     logging.info(f'Energy zeros shifted by {delta.tolist()} eV, from {len(before)} training frames: energy per atom '
@@ -189,7 +175,7 @@ def condition_energy(model, loader, device):
 
 
 class FusedConvolution(torch.nn.Module):
-    """The CuEq tensor product and scatter of an interaction as one CUDA kernel, the unfused map on the CPU."""
+    """CuEq tensor product and scatter of an interaction as one CUDA kernel, the unfused map on the CPU."""
 
     def __init__(self, unfused, dtype):
         super().__init__()
@@ -327,8 +313,7 @@ def compatible_electrostatics(head):
 
 
 class Replay:
-    """The frames of the replay head with their DFT energies and forces: one batch of the training frames per
-    training step, and the errors of the head on the validation frames."""
+    """Frames of the replay head: one training batch per training step, and its validation errors."""
 
     def __init__(self, train, valid, batch_size, valid_batch_size, energy_weight, forces_weight, device):
         self.loader = torch_geometric.dataloader.DataLoader(train, batch_size=batch_size, shuffle=True, drop_last=True)
@@ -360,13 +345,8 @@ class Replay:
 
 
 def replay_frames(args):
-    """The training and validation frames of the replay head with their DFT energies and forces, read as in MACE's
-    multihead finetuning. From files: pt_train_file and pt_valid_file (without the second, the fraction
-    valid_fraction of the first), with the labels under the keys of the entry pt_head of heads (without it, MACE's
-    names REF_energy and REF_forces). Or one of MACE's replay sets, named as in MACE (mp, matpes_pbe, matpes_r2scan,
-    omat): MACE downloads it once to its cache and selects num_samples_pt frames of it with filter_type_pt and
-    subselect_pt.
-    """
+    """Training and validation frames of the replay head, from pt_train_file and pt_valid_file with the keys of
+    heads['pt_head'], or one of MACE's replay sets (mp, matpes_pbe, matpes_r2scan, omat)."""
     from mace.tools.multihead_tools import HeadConfig, assemble_replay_data
     from mace.tools.scripts_utils import get_dataset_from_xyz
     keys = data.KeySpecification.from_defaults()
@@ -385,13 +365,8 @@ def replay_frames(args):
 
 
 def install_replay_head(model, foundation, args):
-    """The foundation as a second head on the shared backbone, as in MACE's multihead finetuning: MACE-POLAR, or a
-    foundation model of plain MACE.
-
-    It trains on the DFT energies and forces of its replay frames (replay_frames), one batch of them per training
-    step, so the backbone keeps what the foundation learned where the MACE-VOLT data says nothing. Its errors on
-    its validation frames are logged at the start and with every validation.
-    """
+    """The foundation as a second head on the shared backbone, trained on its replay frames as in MACE's multihead
+    finetuning."""
     if foundation is None:
         raise ValueError('multiheads_finetuning needs a foundation_model')
     head = deepcopy(foundation).to(args.device)

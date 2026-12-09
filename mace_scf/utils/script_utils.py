@@ -17,8 +17,7 @@ from mace.tools.tables_utils import custom_key  as mace_table_custom_key
 # update
 from mace import data
 from ..data import ExtAtomicData
-from .train import evaluate
-from mace_scf.electrostatics.potential_response import full_rmse_columns, full_rmse_row, full_rmse_targets
+from .train import evaluate, full_rmse_targets, thousandths
 
 
 
@@ -252,9 +251,19 @@ def create_error_table(
         # add new tables here...
 
     if table_type == "FullRMSE":
-        # every target that the stage trains or that one of the data sets has labels for
+        # every target that the loss trains or that one of the data sets has labels for
         targets = full_rmse_targets(loss_fn, *[raw for _, raw in evaluated])
-        table.field_names = full_rmse_columns(targets)
-        for name, raw in evaluated:
-            table.add_row(full_rmse_row(name, raw, targets))
+        rows = [["config_type"]] + [[name] for name, _ in evaluated]
+        for target, column, _, _, keys in targets:
+            rows[0].append("RMSE " + column)
+            for row, (_, raw) in zip(rows[1:], evaluated):
+                row.append("/".join(thousandths(raw, key, 2) for key in keys))
+            if target == "F":
+                rows[0].append("relative F RMSE %")
+                for row, (_, raw) in zip(rows[1:], evaluated):
+                    relative = raw.get("rel_rmse_f")
+                    row.append(f"{relative:.2f}" if isinstance(relative, float) else "nan")
+        table.field_names = rows[0]
+        for row in rows[1:]:
+            table.add_row(row)
     return table

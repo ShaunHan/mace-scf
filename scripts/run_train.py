@@ -89,6 +89,9 @@ def build_lr_scheduler(optimizer, args):
 def main() -> None:
     args = mace_scf.utils.extended_arg_parser().parse_args()
     check_config_conflicts(args)
+    if args.foundation_model:
+        # As in MACE, the foundation model sets the architecture, its cutoff included.
+        args.r_max = float(torch.load(args.foundation_model, map_location="cpu", weights_only=False).r_max)
     tag = tools.get_tag(name=args.name, seed=args.seed)
 
     if args.distributed:

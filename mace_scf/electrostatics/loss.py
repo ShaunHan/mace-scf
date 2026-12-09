@@ -1,3 +1,5 @@
+import math
+
 import torch
 
 from mace.tools import TensorDict
@@ -11,15 +13,7 @@ from mace.modules.loss import (
     weighted_mean_squared_stress,
 )
 from .utils import compute_effective_index
-from .potential_response import (
-    FourierDensityError,
-    FourierMagnetizationDensityError,
-    FourierPotentialError,
-    replay_loss,
-    weighted_mean_squared_error_band_edges,
-    weighted_mean_squared_error_dos,
-    weighted_mean_squared_error_vacuum_potential,
-)
+from .atomic_response import gaussian_step
 import logging
 
 
@@ -249,6 +243,143 @@ class FixedPointStability(torch.nn.Module):
             pred["perturbed_density"] ** 2, ref["batch"], dim=0, dim_size=num_graphs
         )
         return torch.mean(self.activation(output_norms / perturbation_norms - self.offset))
+
+
+def weighted_mean_squared_error_vacuum_potential(ref: Batch, pred: TensorDict) -> torch.Tensor:
+    # vacuum_potential: [n_graphs, ]
+    configs_weight = ref.weight * ref.vacuum_potential_weight  # [n_graphs, ]
+    return torch.mean(configs_weight * torch.square(ref["vacuum_potential"] - pred["vacuum_potential"]))
+
+
+def weighted_mean_squared_error_band_edges(ref: Batch, pred: TensorDict) -> torch.Tensor:
+    # band_edges: [n_graphs, 2], valence band maximum and conduction band minimum
+    if pred.get("band_edges") is None:
+        return ref.weight.new_zeros(())
+    configs_weight = ref.weight * ref.band_edges_weight  # [n_graphs, ]
+    error = pred["band_edges"] - ref["band_edges"].reshape(-1, 2)
+    return torch.mean(configs_weight * error.square().sum(-1))
+
+
+def label_electrons(ref: Batch, energies: torch.Tensor, width: float):
+    """States of every density of states label between its Fermi level and each of energies, electrons above and
+    holes below it, smoothed by Gaussian steps of width; and the energies at least two widths inside the label."""
+    shapes = ref["dos_shape"].reshape(-1, 2).tolist()
+    energies = energies.double()
+    counts = torch.zeros((len(shapes), len(energies)), dtype=torch.float64, device=energies.device)
+    held = torch.zeros((len(shapes), len(energies)), dtype=torch.bool, device=energies.device)
+    start = first = 0
+    for graph, (rows, bins) in enumerate(shapes):
+        if rows == 0:
+            continue
+        states = ref["dos"][start:start + rows * bins].reshape(rows, bins).to(counts).sum(0)
+        energy = ref["dos_energy"][first:first + bins].to(counts)
+        start, first = start + rows * bins, first + bins
+        low, high = float(energy[0]) + 2.0 * width, float(energy[-1]) - 2.0 * width
+        if not low < 0.0 < high:
+            continue
+        number = states * (energy[1] - energy[0])
+        counts[graph] = (number * (gaussian_step((energies[:, None] - energy) / width)
+                                   - gaussian_step(-energy / width))).sum(-1)
+        held[graph] = (energies >= low) & (energies <= high)
+    return counts, held
+
+
+def dos_squared_errors(ref: Batch, pred: TensorDict):
+    """Mean squared error of the states per atom of every graph over the energies its label holds, and whether it
+    has a label."""
+    # dos_electrons: [n_graphs, n_energies], states per atom between the Fermi level and each of dos_energies
+    electrons, held = label_electrons(ref, pred["dos_energies"], float(pred["dos_width"]))
+    held = held & pred["dos_electrons_mask"][:, None]
+    num_atoms = (ref.ptr[1:] - ref.ptr[:-1])[:, None]
+    error = torch.where(held, pred["dos_electrons"] - electrons.to(pred["dos_electrons"]) / num_atoms, 0.0)
+    number = held.sum(-1)
+    return error.square().sum(-1) / number.clamp_min(1), number > 0
+
+
+def weighted_mean_squared_error_dos(ref: Batch, pred: TensorDict) -> torch.Tensor:
+    if pred.get("dos_electrons") is None:
+        return ref.weight.new_zeros(())
+    configs_weight = ref.weight * ref.dos_weight  # [n_graphs, ]
+    return torch.mean(configs_weight * dos_squared_errors(ref, pred)[0])
+
+
+def collate_fft(values, shapes, grid):
+    """Flattened FFT labels of every graph on the common grid of the batch, [n_graphs, n_modes, 2]."""
+    output, offset = [], 0
+    for shape in shapes.reshape(-1, 3).tolist():
+        size = math.prod(shape)
+        modes = [torch.fft.fftfreq(n, d=1.0 / n, device=values.device).round().long() for n in shape]
+        value = values[offset:offset + size].reshape(shape)
+        offset += size
+        target = values.new_zeros(grid)
+        index = [m % g for m, g in zip(modes, grid)]
+        keep = [(m.abs() <= (g - 1) // 2) for m, g in zip(modes, grid)]
+        target[torch.meshgrid(*[i[k] for i, k in zip(index, keep)], indexing="ij")] = value[torch.meshgrid(
+            *[torch.nonzero(k)[:, 0] for k in keep], indexing="ij")] * (math.prod(grid) / size)
+        output.append(target.reshape(-1))
+    output = torch.stack(output)
+    return torch.stack((output.real, output.imag), -1)
+
+
+def fourier_label(ref: Batch, pred: TensorDict, key: str):
+    """FFT label of every graph on the k-vectors of the prediction, and the modes the label holds."""
+    grid = pred["k_vectors_grid_shape"].tolist()
+    label = collate_fft(ref[key], ref[key + "_shape"], grid).to(pred[key])
+    modes = torch.cartesian_prod(*[torch.fft.fftfreq(n, d=1.0 / n, device=label.device).round() for n in grid])
+    half = torch.div(ref[key + "_shape"].reshape(-1, 3) - 1, 2, rounding_mode="floor").to(label.device)
+    return label, (modes[None].abs() <= half[:, None]).all(-1)
+
+
+def spectral_errors(ref: Batch, pred: TensorDict, key: str, widths):
+    """Parseval mean squares of a Fourier prediction minus its label, both smeared by Gaussians of widths (A), per
+    graph. Potentials are compared without their mean."""
+    configs_weight = ref.weight * getattr(ref, key + "_weight")  # [n_graphs, ]
+    if pred.get(key) is None or ref[key].numel() == 0:
+        return [configs_weight * 0.0 for _ in widths]
+    label, held = fourier_label(ref, pred, key)
+    k2 = pred["k_vectors"].square().sum(-1)
+    active = pred["k_vectors_mask"] & held & (configs_weight > 0)[:, None]
+    if key == "fourier_potential":
+        active = active & (k2 > 0)
+    errors = []
+    for width in widths:
+        smeared = (pred[key] - label) * torch.exp(-0.5 * width**2 * k2)[..., None]
+        difference = torch.where(active[..., None], smeared, 0.0)
+        errors.append(configs_weight * difference.square().sum((-1, -2))
+                      / pred["k_vectors_grid_shape"].prod().to(difference).square())
+    return errors
+
+
+class FourierError:
+    # [n_graphs, n_modes, 2], the FFT of a field on the grid of k_vectors, summed over smearing widths (A)
+    key, scale, smearing_widths = "", 1.0, []
+
+    def __init__(self, smearing_widths=None):
+        if smearing_widths is not None:
+            self.smearing_widths = [float(width) for width in smearing_widths]
+
+    def __call__(self, ref: Batch, pred: TensorDict) -> torch.Tensor:
+        return torch.mean(sum(spectral_errors(ref, pred, self.key, self.smearing_widths))) / self.scale
+
+
+class FourierDensityError(FourierError):
+    # (me/A^3)^2
+    key, scale, smearing_widths = "fourier_density", 1e-6, [3.0]
+
+
+class FourierPotentialError(FourierError):
+    # V^2
+    key, scale, smearing_widths = "fourier_potential", 1.0, [0.0, 1.5]
+
+
+class FourierMagnetizationDensityError(FourierError):
+    # (hundredths of a Bohr magneton/A^3)^2
+    key, scale, smearing_widths = "fourier_magnetization_density", 1e-4, [1.0]
+
+
+def replay_loss(ref: Batch, pred: TensorDict) -> torch.Tensor:
+    # replay: [], loss of the replay head of a multihead finetuning on its own frames
+    return pred["replay"] if "replay" in pred else ref.weight.new_zeros(())
 
 
 _LOSS_FUNCTIONS = {

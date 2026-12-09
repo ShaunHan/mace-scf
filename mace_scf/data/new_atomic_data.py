@@ -357,10 +357,8 @@ class ExtAtomicData(AtomicData):
             return value.reshape(-1), torch.tensor(value.shape, dtype=torch.long)
 
         def projected(name):
-            # [1, energies] density of states of the cell (states/eV) at the energies DOS_STEP * j, j = -n..n, from
-            # the Fermi level of DFT, out to where DFT has all its states, as scripts/collect_vasp_data.py writes it
-            # (vasp_dos). A label of one row per atom is summed over its atoms. Stored flat with its shape, as the
-            # graphs of a batch differ in both.
+            # [1, energies] density of states of the cell (states/eV) at DOS_STEP * j, j = -n..n, from the Fermi
+            # level, or one row per atom; stored flat with its shape
             value = config.properties.get(name)
             if value is None:
                 return (torch.zeros((0,), dtype=torch.float32), torch.zeros((2,), dtype=torch.long),

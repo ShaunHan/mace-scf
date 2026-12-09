@@ -13,7 +13,8 @@ then fixed (SHE_OFFSET = None).
 
 Every step adds a row to dft_md_<RUN_INDEX>/md.csv, and every TRAJECTORY_INTERVAL steps a frame to md.xyz, the INPUT
 of dft_runs.py for training labels. A VASP job runs STEPS_PER_JOB steps in job_<k>; the next continues from its CONTCAR
-(positions and velocities), WAVECAR and potentiostat.json (step, Q, <Delta>).
+(positions and velocities), WAVECAR and potentiostat.json (steps done, Q and its move in the last step, <Delta>). The
+CONTCAR holds the last step done, so the next job first repeats it; that step is recorded once.
 """
 import json
 import sys
@@ -104,7 +105,9 @@ def main():
             (done[-1] / 'WAVECAR').replace(job / 'WAVECAR')
         kpts = np.maximum(1, np.rint(np.linalg.norm(np.linalg.inv(atoms.cell.array).T, axis=1) / .025)).astype(int)
         kpts[2] = 1                                                     # dft_runs.py's k points for a slab
-        nsw = min(STEPS_PER_JOB, TOTAL_STEPS - state['step'])
+        steps = min(STEPS_PER_JOB, TOTAL_STEPS - state['step'])
+        # A CONTCAR holds the last step done, so VASP's first step after it repeats that step: one step more.
+        nsw = steps + bool(done)
         seed = int(np.random.default_rng([SEED, RUN_INDEX, state['step'], 2]).integers(900000000))  # VASP's thermostat
         calc = Vasp(**INCAR, kpts=kpts, nsw=nsw, directory=str(job), random_seed=[seed, 0, 0],
                     langevin_gamma=[FRICTION_PER_FS * 1000.] * len(set(atoms.get_chemical_symbols())),
@@ -118,9 +121,9 @@ def main():
         settings = dict(geometry, target_potential=target, alignment_fs=ALIGN_PS * 1000., capacitance=CAPACITANCE,
                         tauphi_fs=TAUPHI_FS, temperature_K=TEMPERATURE_K, timestep_fs=TIMESTEP_FS, seed=SEED,
                         run_index=RUN_INDEX, trajectory_interval=TRAJECTORY_INTERVAL, she_absolute_V=SHE_ABSOLUTE_V,
-                        **{key: value for key, value in state.items() if key != 'charge'})
+                        repeat=bool(done), **{key: value for key, value in state.items() if key != 'charge'})
         (job / 'vasp_plugin.py').write_text(f'C = {settings!r}\n' + PLUGIN)
-        print(f'run {RUN_INDEX}, U* = {target:+.4f} V vs SHE: MD steps {state["step"]} to {state["step"] + nsw} in '
+        print(f'run {RUN_INDEX}, U* = {target:+.4f} V vs SHE: MD steps {state["step"]} to {state["step"] + steps} in '
               f'{job}', flush=True)
         atoms.calc = calc
         atoms.get_potential_energy()
@@ -249,6 +252,12 @@ def occupancies(constants, additions):
     """P2's thermopotentiostat at the end of the MD step: Q' = Q - C0 (V - V*) (1 - g) + sqrt(kT C0 (1 - g^2)) xi,
     g = exp(-dt/tau), V = -mu/e - dE/dQ_cc, V* = 4.44 V + U* - <Delta>; NELECT follows Q."""
     global _step
+    if C["repeat"]:
+        # The first step of a job that continues from a CONTCAR repeats the last step of the job before, at its Q: it
+        # is recorded, so it only repeats that step's move of Q.
+        C["repeat"] = False
+        additions.NELECT -= C["dq"]
+        return
     mu, charge, vacuum = float(constants.EFERMI), _last["charge"], _last["vacuum"]
     if not np.isfinite(vacuum):
         raise ValueError("No field-free vacuum above the slab")
@@ -265,7 +274,7 @@ def occupancies(constants, additions):
           + np.sqrt(KB * C["temperature_K"] * C["capacitance"] * (1 - decay**2)) * noise)
     additions.NELECT -= dq
     step, _step = _step, _step + 1
-    Path("potentiostat.tmp").write_text(json.dumps(dict(step=_step, charge=charge + dq, mean_offset=C["mean_offset"],
+    Path("potentiostat.tmp").write_text(json.dumps(dict(step=_step, charge=charge, dq=dq, mean_offset=C["mean_offset"],
                                                         averaged=C["averaged"], aligned=C["aligned"])))
     os.replace("potentiostat.tmp", "potentiostat.json")
     new = not Path("../md.csv").exists()

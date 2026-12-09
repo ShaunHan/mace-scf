@@ -324,9 +324,7 @@ def get_param_options(model, args):
             }
         )
     if args.model == "PotentialResponse":
-        # Decay the maps of the response, not its references or its mixture of the layers: the species biases and
-        # sources and the biases of its layers are physical levels and offsets, and pulling them to zero is a prior
-        # on the gauge, not smoothness; the mixture sets the scale of the features the response is normalized to.
+        # weight decay on the maps of the response, not on its levels and offsets
         groups = {"response": [], "response_references": []}
         for name, p in model.response.named_parameters():
             groups["response" if name.endswith("weight") and p.ndim >= 2 else "response_references"].append(p)

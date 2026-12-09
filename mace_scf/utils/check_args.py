@@ -133,6 +133,9 @@ def fill_default_dirs(args: argparse.Namespace):
 
 
 def compute_and_fill_irreps(args):
+    if args.hidden_irreps is None and args.num_channels is None and args.max_L is None:
+        # the default of MACE; a foundation model sets its own
+        args.hidden_irreps = "128x0e + 128x1o"
     if args.num_channels is not None and args.max_L is not None:
         assert args.num_channels > 0, "num_channels must be positive integer"
         assert args.max_L >= 0, "max_L must be non-negative integer"

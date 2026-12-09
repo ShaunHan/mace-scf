@@ -1,0 +1,274 @@
+import math
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from .fourier_space import solid_harmonics
+
+RESPONSE_SCALE = .02
+# smallest background density of states (e/V), so that every charge has a finite level
+DOS_FLOOR = 1.e-5
+# background density of states (e/V) of every atom at the start
+BACKGROUND_START = 1.e-3
+# background density of states (e/V) per unit of its readout
+BACKGROUND_SCALE = 1.e-3
+# density of states (e/V) of every atom at every energy at the start
+DOS_START = .1
+# the energies of the states of an atom reach ENERGY_RANGE (eV) to either side of its neutral level
+ENERGY_RANGE = 10.
+# spacing and Gaussian width (eV) of the energies of the states
+RESOLUTION = 0.1
+# a Gaussian step is one or zero beyond REACH energy spacings, to 1e-17
+REACH = 6
+
+
+def positive(x):
+    return RESPONSE_SCALE*(F.softplus(x+math.log(math.expm1(1.)))+1.e-6)
+
+
+def gaussian(x):
+    return torch.exp(-x*x)/math.sqrt(math.pi)
+
+
+def gaussian_step(x):
+    return .5*torch.erfc(-x)
+
+
+def gaussian_ramp(x):
+    return x*gaussian_step(x)+.5*gaussian(x)
+
+
+def vector_asinh(vector):
+    squared = vector.square().sum(-1, keepdim=True)
+    threshold = math.sqrt(torch.finfo(vector.dtype).eps)
+    norm = squared.clamp_min(threshold).sqrt()
+    small = squared.clamp_max(threshold)
+    series = 1.-small/6.+3.*small.square()/40.
+    return vector*torch.where(squared < threshold, series, torch.asinh(norm)/norm)
+
+
+def vector_harmonics(vector, order):
+    """Solid harmonics of order 1 to order of every vector channel, (..., channels, components)."""
+    return vector if order <= 1 else torch.cat((vector, solid_harmonics(order, vector)[..., 4:]), -1)
+
+
+def passed_states(band, place, moves, width, runs):
+    """States (e) every atom passes when its level moves by moves energy spacings, and its density of states (e/V)
+    at the moved level. band and place are (..., atoms, energies), moves (K,) whole spacings or (..., 1, K).
+
+    The energies come in runs of equal spacing: the states of a run below the level are a running sum, and only the
+    2 REACH states around the level need their Gaussian steps.
+    """
+    size = band.shape[-1]//runs
+    band = band.reshape(*band.shape[:-1], runs, size)
+    first = place.reshape(*place.shape[:-1], runs, size)[..., :1]/width
+    running, padded = F.pad(band.cumsum(-1), (1, 0)), F.pad(band, (1, 1))
+
+    def read(whole, fraction):
+        steps = running.gather(-1, (whole-REACH+1).clamp(0, size))
+        states = torch.zeros_like(steps)
+        for d in range(-REACH, REACH):
+            near = padded.gather(-1, (whole-d).clamp(-1, size)+1)
+            steps = steps+gaussian_step(fraction+d)*near
+            states = states+gaussian(fraction+d)*near
+        return steps, states
+    base = torch.floor(first)
+    start = read(base.long(), first-base)[0]
+    if moves.is_floating_point():
+        level = first+moves.unsqueeze(-2)
+        whole = torch.floor(level)
+        steps, states = read(whole.long(), level-whole)
+    else:
+        steps, states = read(base.long()+moves, first-base)
+    return ((steps-start)*width).sum(-2), states.sum(-2)
+
+
+class AtomicResponse(nn.Module):
+    """Response of every atom, read from the scalars and vectors of all layers: its bias (neutral level), dd_dE,
+    permanent moments d0, local amplitudes, and its density of states with band offset, band opening, background and,
+    for spin-polarized data, spin splitting.
+
+    The density of states is a sum of Gaussians on a grid of energies with no energy at its centre. The band opening
+    moves the lower half of the grid down and the upper half up by half of it, and the band offset moves the grid on
+    the axis of the potential at the atom. The background is a constant density of states, not counted in the band
+    edges. Each spin holds half of the states, split by the spin splitting.
+    """
+
+    def __init__(self, num_scalars, num_vectors, num_layers, num_elements, num_sources, energy_range=ENERGY_RANGE,
+                 smearing_width=RESOLUTION, width=64, max_l=1, completion_max_l=1, spin_polarized=False,
+                 vector_layers=None):
+        super().__init__()
+        # linear maps of every layer, summed
+        self.mixer_scalar = nn.Parameter(torch.randn(num_layers*num_scalars, num_scalars))
+        self.mixer_vector = nn.Parameter(torch.randn(
+            (num_layers if vector_layers is None else vector_layers)*num_vectors, num_vectors))
+        self.max_l, self.completion_max_l = int(max_l), int(completion_max_l)
+        self.vector_width = min(16, max(4, num_vectors))
+        self.num_sources = num_sources
+        self.chemical_scalar = nn.Linear(num_scalars, width)
+        self.chemical_vector = nn.Linear(num_vectors, self.vector_width, bias=False)
+        self.shared = nn.Sequential(nn.Linear(width+self.vector_width, width), nn.SiLU(), nn.Linear(width, width),
+                                    nn.SiLU())
+        self.bias_readout = nn.Linear(width, 1)
+        self.d0_readout = nn.Linear(width, self.max_l*self.vector_width)
+        self.dd_dE_readout = nn.Linear(width, self.max_l)
+        half = int(round(energy_range/smearing_width))
+        centers = (torch.arange(-half, half)+.5)*(energy_range/half)
+        self.dos_width = float(centers[1]-centers[0])
+        self.register_buffer('dos_centers', centers)
+        self.register_buffer('dos_sides', torch.sign(centers))
+        self.dos_readout = nn.Linear(width, len(centers))
+        self.species_bias = nn.Parameter(torch.zeros(num_elements))
+        self.species_band_offset = nn.Parameter(torch.zeros(num_elements))
+        self.band_offset_readout = nn.Linear(width, 1, bias=False)
+        self.species_band_opening = nn.Parameter(torch.zeros(num_elements))
+        self.band_opening_readout = nn.Linear(width, 1, bias=False)
+        self.background_readout = nn.Linear(width, 1)
+        self.spin_polarized = bool(spin_polarized)
+        if self.spin_polarized:
+            self.species_spin_splitting = nn.Parameter(torch.zeros(num_elements))
+            self.spin_splitting_readout = nn.Linear(width, 1, bias=False)
+            nn.init.zeros_(self.spin_splitting_readout.weight)
+        self.species_source = nn.Parameter(torch.zeros(num_elements, num_sources))
+        self.local_source_scalar = nn.Linear(width, num_sources, bias=False)
+        self.local_source_vectors = nn.ModuleList(nn.Linear(self.vector_width, num_sources, bias=False)
+                                                  for _ in range(self.completion_max_l))
+        for layer in (self.bias_readout, self.d0_readout, self.dd_dE_readout, self.dos_readout,
+                      self.band_offset_readout, self.band_opening_readout, self.background_readout,
+                      self.local_source_scalar, *self.local_source_vectors):
+            nn.init.zeros_(layer.weight)
+            if layer.bias is not None:
+                nn.init.zeros_(layer.bias)
+        nn.init.constant_(self.dos_readout.bias, math.log(math.expm1(DOS_START)))
+        nn.init.constant_(self.background_readout.bias, BACKGROUND_START/BACKGROUND_SCALE)
+        self.register_buffer('scalar_unit', torch.ones(num_scalars))
+        self.register_buffer('vector_unit', torch.ones(num_vectors))
+
+    def mix(self, scalars, vectors):
+        return (scalars@self.mixer_scalar/math.sqrt(self.mixer_scalar.shape[1]),
+                torch.einsum('...kc,kd->...dc', vectors, self.mixer_vector)/math.sqrt(self.mixer_vector.shape[1]))
+
+    def features(self, scalars, vectors):
+        scalars, vectors = self.mix(scalars, vectors)
+        chemical = self.chemical_scalar(torch.asinh(scalars)/self.scalar_unit)
+        vector = vector_asinh(vectors/self.vector_unit[:, None])
+        return chemical, self.chemical_vector(vector.transpose(-1, -2)).transpose(-1, -2)
+
+    def forward(self, chemical, vector, attrs, mask):
+        hidden = self.shared(torch.cat((chemical, torch.asinh(vector.square().sum(-1))), -1))
+        bias = (attrs@self.species_bias+self.bias_readout(hidden)[..., 0])*mask
+        dd_dE = positive(self.dd_dE_readout(hidden))*mask[..., None]
+        coefficients = F.softplus(self.dos_readout(hidden))*mask[..., None]
+        band_offset = (attrs@self.species_band_offset+self.band_offset_readout(hidden)[..., 0])*mask
+        band_opening = (attrs@self.species_band_opening+self.band_opening_readout(hidden)[..., 0])*mask
+        background = torch.sqrt(DOS_FLOOR**2+(BACKGROUND_SCALE*self.background_readout(hidden)[..., 0]).square())*mask
+        harmonics = vector_harmonics(vector, max(self.max_l, self.completion_max_l))
+        gates = self.d0_readout(hidden).reshape(*hidden.shape[:-1], self.max_l, vector.shape[-2])
+        d0 = [torch.einsum('bnv,bnvc->bnc', gates[..., l-1, :], harmonics[..., l*l-1:(l+1)**2-1])
+              for l in range(1, self.max_l+1)]
+        d0 = torch.cat(d0, -1)/math.sqrt(vector.shape[-2]) if d0 else bias.new_zeros(*bias.shape, 0)
+        amplitudes = [attrs@self.species_source+self.local_source_scalar(hidden)]
+        for l, layer in enumerate(self.local_source_vectors, 1):
+            amplitudes.append(layer(harmonics[..., l*l-1:(l+1)**2-1].transpose(-1, -2)).transpose(-1, -2).flatten(-2))
+        splitting = None
+        if self.spin_polarized:
+            splitting = (attrs@self.species_spin_splitting+self.spin_splitting_readout(hidden)[..., 0])*mask
+        return (bias, dd_dE, coefficients, d0*mask[..., None], torch.cat(amplitudes, -1)*mask[..., None],
+                band_offset, band_opening, splitting, background)
+
+    def origin(self, bias, band_offset):
+        """Neutral level of every atom on its energy grid."""
+        return band_offset-bias
+
+    def metallic(self, coefficients, origin, opening, splitting=None):
+        """1 for an atom with band states at its neutral level, 0 for one whose neutral level lies in a gap."""
+        states = self.charge(coefficients, origin, opening, torch.zeros_like(origin), origin=origin,
+                             splitting=splitting)[1]
+        return -torch.expm1(-(states/BACKGROUND_START).square())
+
+    def places(self, level, opening):
+        """Level of every atom from each of its energies, (..., atoms, energies)."""
+        return level[..., None]-.5*opening[..., None]*self.dos_sides-self.dos_centers
+
+    def spin_states(self, band, place, splitting):
+        """States of both spins side by side, (..., atoms, 2 energies)."""
+        if splitting is None:
+            return band, place
+        half = .5*splitting[..., None]
+        return .5*torch.cat((band, band), -1), torch.cat((place-half, place+half), -1)
+
+    def charge(self, coefficients, level, opening, background, origin=None, splitting=None):
+        """Charge of every atom, its states from origin to level, and its density of states at level."""
+        w = self.dos_width
+        origin = torch.zeros_like(level) if origin is None else origin
+        if splitting is not None:
+            half = .5*splitting
+            up = self.charge(coefficients, level-half, opening, background, origin-half)
+            down = self.charge(coefficients, level+half, opening, background, origin+half)
+            return .5*(up[0]+down[0]), .5*(up[1]+down[1])
+        x, x0 = self.places(level, opening)/w, self.places(origin, opening)/w
+        dq = (coefficients*(gaussian_step(x)-gaussian_step(x0))).sum(-1)*w+background*(level-origin)
+        return dq, (coefficients*gaussian(x)).sum(-1)+background
+
+    def moments(self, coefficients, level, opening, background, splitting):
+        """Magnetic moment of every atom (Bohr magnetons)."""
+        return .5*(self.charge(coefficients, level+.5*splitting, opening, background)[0]
+                   - self.charge(coefficients, level-.5*splitting, opening, background)[0])
+
+    def energy(self, coefficients, level, origin, opening, background, splitting=None):
+        """Integral of the charge over the level, from origin to level."""
+        if splitting is not None:
+            half = .5*splitting
+            return .5*(self.energy(coefficients, level+half, origin+half, opening, background)
+                       + self.energy(coefficients, level-half, origin-half, opening, background))
+        w = self.dos_width
+        x, x0, span = self.places(level, opening)/w, self.places(origin, opening)/w, level-origin
+        return (coefficients*(w*(gaussian_ramp(x)-gaussian_ramp(x0))
+                              - span[..., None]*gaussian_step(x0))).sum(-1)*w+.5*background*span.square()
+
+    def electrons(self, coefficients, level, opening, background, steps, splitting=None):
+        """Electrons every atom takes up when the Fermi level rises by k energy spacings, k = -steps to steps."""
+        band, place = self.spin_states(coefficients, self.places(level, opening), splitting)
+        moves = torch.arange(-steps, steps+1, device=level.device)
+        passed = passed_states(band, place, moves, self.dos_width, 2*band.shape[-1]//len(self.dos_centers))[0]
+        return background[..., None]*moves*self.dos_width-passed.flip(-1)
+
+    def band_edges(self, coefficients, level, opening, mask, count, splitting=None, tolerance=1.e-10):
+        """Distances of the valence band maximum below and of the conduction band minimum above the Fermi level: where
+        the band states of every cell hold count (cells,) holes below and count electrons above it.
+
+        Newton steps inside a bracket find both, and one differentiable step at the root gives the derivatives.
+        """
+        w, top = self.dos_width, float(self.dos_centers[-1])
+        band, place = self.spin_states(coefficients, self.places(level, opening), splitting)
+        runs = 2*band.shape[-1]//len(self.dos_centers)
+        tolerance = max(tolerance, 16.*torch.finfo(level.dtype).eps*top)
+        direction = torch.tensor([1., -1.], dtype=level.dtype, device=level.device)
+        target, floor = count[:, None].expand(-1, 2), count/w
+
+        def held(band, place, distance):
+            passed, states = passed_states(band, place, (direction*distance/w)[:, None], w, runs)
+            passed, states = (passed*mask[..., None]).sum(1), (states*mask[..., None]).sum(1)
+            return direction*passed-target, states
+        with torch.no_grad():
+            fixed = band.detach(), place.detach()
+            low, high = torch.zeros_like(target), torch.full_like(target, top)
+            reached = held(*fixed, high)[0] >= 0.
+            distance = torch.where(reached, .5*high, high)
+            for _ in range(200):
+                value, slope = held(*fixed, distance)
+                low, high = torch.where(value < 0., distance, low), torch.where(value < 0., high, distance)
+                step = distance-value/slope
+                inside = (step >= low) & (step <= high)
+                step = torch.where(reached, torch.where(inside, step, .5*(low+high)), distance)
+                converged = float((step-distance).abs().max()) < tolerance
+                distance = step
+                if converged:
+                    break
+            slope = torch.maximum(held(*fixed, distance)[1], floor[:, None])
+        value = held(band, place, distance)[0]
+        # an edge beyond the energy range stays there, with the derivative asking for the missing states
+        value = value-torch.where(reached, 0., value.detach())
+        edges = distance-value/slope
+        return edges[:, 0], edges[:, 1]

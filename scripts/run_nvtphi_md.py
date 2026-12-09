@@ -10,8 +10,8 @@ from the sheet to the vacuum, Delta phi_vac-cc = WF/e - dE/dQ, changes with the 
 and only if DELTA_Q0 is the <Delta phi_vac-cc>_0 of this model (run_nvt_md.py prints it). A DELTA_Q0 that is off shifts
 the ladder and nothing else: every result below is read from sampled values.
 A wall WALL_GAP above the water of the start frame keeps every molecule in the water. Every sample records ions, the
-number of O that do not hold two H (0 while all of it is water), and every trajectory frame the share of its charge the
-electrode holds, electrode_share (see MIN_ELECTRODE_SHARE).
+number of ions in the water (0 while all of it is water, whatever adsorbs), and every trajectory frame the share of
+its charge the electrode holds, electrode_share (see MIN_ELECTRODE_SHARE).
 Each run writes OUTPUT_ROOT/U_<U*>/md.csv and md.traj; a later start continues every run from its own md.traj. At the
 end, per run: <Q>, <U>, <Delta phi_vac-cc> and the two slopes its fluctuations give exactly, d<Q>/dV* = var(Q)/kT and
 d<U>/dV* = cov(U, Q)/kT; over all runs, two lines through the run means with errors from the scatter of the runs
@@ -33,6 +33,7 @@ for _name in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
 import numpy as np
 from ase import units
 from ase.constraints import FixCom, Hookean
+from ase.data import covalent_radii
 from ase.geometry import get_distances
 from ase.io import read
 from ase.io.trajectory import Trajectory
@@ -75,10 +76,18 @@ def jackknife(x, blocks=10):
 
 
 def ions(atoms):
-    """The number of O that do not hold two H, every H counted on its nearest O: 0 in water."""
-    o, h = (atoms.positions[atoms.numbers == z] for z in (8, 1))
-    owner = get_distances(h, o, cell=atoms.cell, pbc=atoms.pbc)[1].argmin(axis=1)
-    return int((np.bincount(owner, minlength=len(o)) != 2).sum())
+    """The number of ions in the water: O bonded to neither the electrode nor another O that do not hold two H, every
+    H counted on its nearest O unless it is adsorbed, bonded to the electrode and to no O. Water alone gives 0."""
+    z, radii = atoms.numbers, 1.2*covalent_radii[atoms.numbers]
+    distances = get_distances(atoms.positions, cell=atoms.cell, pbc=atoms.pbc)[1]
+    bonded = (distances < radii[:, None]+radii) & (distances > 0.)
+    o = np.flatnonzero(z == 8)
+    if not len(o):
+        return 0
+    h = np.flatnonzero((z == 1) & (bonded[:, o].any(1) | ~bonded[:, ~np.isin(z, [1, 8])].any(1)))
+    held = np.bincount(distances[np.ix_(h, o)].argmin(1), minlength=len(o))
+    alone = ~bonded[np.ix_(o, np.flatnonzero(z != 1))].any(1)
+    return int(((held != 2) & alone).sum())
 
 
 def calculator():

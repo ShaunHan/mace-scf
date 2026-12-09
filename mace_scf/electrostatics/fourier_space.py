@@ -1,0 +1,351 @@
+import math
+
+import numpy as np
+import torch
+from e3nn import o3
+from graph_longrange.utils import FIELD_CONSTANT
+from torch.nn import functional as F
+
+# Gaussian tails below exp(-TAIL) are dropped from the sums of the counter charge
+TAIL = 36.
+# form factors of the neutral atoms, P_Z(k)/K on a uniform grid in k (1/A)
+FORM_FACTOR_SPACING, FORM_FACTOR_MAXIMUM = .01, 40.
+FORM_FACTOR_GRID = np.arange(0., FORM_FACTOR_MAXIMUM+.5*FORM_FACTOR_SPACING, FORM_FACTOR_SPACING)
+
+
+def normal_density(x):
+    return torch.exp(-.5*x*x)/math.sqrt(2*math.pi)
+
+
+def normal_step(x):
+    return .5*(1.+torch.erf(x/math.sqrt(2.)))
+
+
+def window_moments(center, width, length):
+    """Charge, first and second moment of a periodic unit Gaussian on the window [0, length), and its edge density."""
+    mass = first = second = edge = torch.zeros_like(center)
+    for n in (-1., 0., 1.):
+        c = center+n*length
+        a, b = -c/width, (length-c)/width
+        pa, pb, part = normal_density(a), normal_density(b), normal_step(b)-normal_step(a)
+        mass = mass+part
+        first = first+c*part+width*(pa-pb)
+        second = second+c.square()*part+2*c*width*(pa-pb)+width.square()*(part+a*pa-b*pb)
+        edge = edge+pb/width
+    return mass, first, second, edge
+
+
+def window_derivatives(center, width, length, order):
+    """Derivatives 0 to order of the periodic unit Gaussian at the window ends 0 and length."""
+    ends = []
+    for end in (0., length):
+        values = [torch.zeros_like(center) for _ in range(order+1)]
+        for n in (-1., 0., 1.):
+            x = (end-center-n*length)/width
+            density, hermite = normal_density(x)/width, [torch.ones_like(x), x]
+            for j in range(1, order):
+                hermite.append(x*hermite[j]-j*hermite[j-1])
+            values = [value+(-1./width)**j*hermite[j]*density for j, value in enumerate(values)]
+        ends.append(values)
+    return ends
+
+
+def solid_harmonics(order, vectors):
+    """Solid harmonics |x|^l Y_lm of e3nn for l = 0 to order; l = 1 is x."""
+    return o3.spherical_harmonics(list(range(order+1)), vectors, False, normalization='norm')
+
+
+def component_orders(order):
+    return [l for l in range(order+1) for _ in range(2*l+1)]
+
+
+def phase_factors(order, sign, reference):
+    """Real and imaginary part of (sign i)^l for every component of the harmonics to order."""
+    cycle = reference.new_tensor([[1., 0.], [0., sign], [-1., 0.], [0., -sign]])
+    factors = cycle[torch.tensor(component_orders(order), device=reference.device) % 4]
+    return factors[:, 0], factors[:, 1]
+
+
+def reciprocal_grid(cell, cutoff):
+    """Odd FFT grid covering the sphere k < cutoff in every cell of the batch."""
+    rcell = 2*math.pi*torch.linalg.inv(cell).transpose(-1, -2)
+    limits = torch.ceil(torch.linalg.vector_norm(cell, dim=-1)*float(cutoff)/(2*math.pi)).long()
+    shape = tuple(2*int(x)+1 for x in limits.max(0).values.detach().cpu())
+    axes = [torch.fft.fftfreq(n, d=1./n, device=cell.device).to(cell) for n in shape]
+    modes = torch.cartesian_prod(*axes)
+    wave = torch.einsum("ki,gij->gkj", modes, rcell)
+    k2 = wave.square().sum(-1)
+    return wave, k2, k2 <= float(cutoff)**2, shape, modes
+
+
+class FourierSpace:
+    """Fourier space of a batch of bulk cells and slabs: its kernels, counter charge sheet and boundary terms, with
+    the atoms packed as (graphs, atoms)."""
+
+    def __init__(self, model, data, positions):
+        self.cell = data['cell'].reshape(-1, 3, 3)
+        self.volume = torch.linalg.det(self.cell).abs()
+        pbc = data['pbc'].reshape(-1, 3).bool()
+        if bool((pbc.sum(-1) < 2).any()):
+            raise NotImplementedError('MACE-VOLT supports periodic bulk and two-periodic slabs')
+        self.slab = pbc.sum(-1) == 2
+        self.axes = (~pbc).long().argmax(-1)
+        rows = torch.arange(len(self.cell), device=positions.device)
+        normal = torch.linalg.cross(self.cell[rows, (self.axes+1) % 3], self.cell[rows, (self.axes+2) % 3])
+        normal = normal*torch.sign((self.cell[rows, self.axes]*normal).sum(-1, keepdim=True))
+        self.normal = normal/torch.linalg.vector_norm(normal, dim=-1, keepdim=True)
+        self.length = (self.cell[rows, self.axes]*self.normal).sum(-1)
+        self.wave, self.k2, self.mask, self.shape, self.modes = reciprocal_grid(self.cell, model.kspace_cutoff)
+        self.ngrid = math.prod(self.shape)
+        self.batch, ptr = data['batch'], data['ptr']
+        self.counts = (ptr[1:]-ptr[:-1]).detach().cpu().tolist()
+        self.size = max(self.counts)
+        self.slot = torch.arange(len(positions), device=positions.device)-ptr[:-1][self.batch]
+        self.present = positions.new_zeros((len(self.counts), self.size))
+        self.present[self.batch, self.slot] = 1.
+        self.width = model.density_width
+        active = self.mask & (self.k2 > 0)
+        self.coulomb = torch.where(active, FIELD_CONSTANT/self.k2.clamp_min(1.e-30), 0.)
+        self.slab_factor = FIELD_CONSTANT/self.volume*self.slab
+        self.external = data['external_field'].reshape(-1, 3)
+        self.field = (self.external*self.normal).sum(-1)
+        if bool(((self.external-self.field[:, None]*self.normal).abs().amax(-1) > 1.e-10).any()
+                or ((self.field != 0) & ~self.slab).any()):
+            raise ValueError('An applied field must be normal to a slab')
+        # the dipole correction plane; the slab is centred half a cell from it
+        self.branch = data['dipole_correction_fraction'].reshape(-1).remainder(1.)
+        self.branch_center = (self.branch+.5).remainder(1.)*self.slab
+        self.origin = self.branch_center[:, None]*self.cell[rows, self.axes]*self.slab[:, None]
+        self.planar = (self.modes[None]*pbc[:, None]).abs().sum(-1) == 0
+        self.axial = self.planar & active & self.slab[:, None]
+        self.order = self.modes[None].expand(len(self.counts), -1, -1).gather(
+            -1, self.axes[:, None, None].expand(-1, len(self.modes), 1)).squeeze(-1)
+        self.attrs = self.pack(data['node_attrs'])
+        # vacuum level of the neutral atoms in the zero-mean potential of periodic DFT
+        self.vacuum_reference = self.attrs.sum(1)@model.vacuum_reference_integrals/self.volume
+        self.counter_charge_sheet(model, data, positions)
+
+        # the nonzero modes inside the cutoff, a half space of them first
+        n1, n2, n3 = self.modes.unbind(-1)
+        half = active & ((n1 > 0) | ((n1 == 0) & ((n2 > 0) | ((n2 == 0) & (n3 > 0)))))
+        size = active.shape[1]
+        keys = torch.arange(size, device=positions.device)+size*((~half).long()+2*(~active).long())
+        keys = keys.sort(-1).values[:, :int(active.sum(-1).max())]
+        self.selected_mask = keys < 2*size
+        self.selected_indices = keys % size
+        self.half_count = int(half.sum(-1).max())
+        self.half_mask = keys[:, :self.half_count] < size
+
+        def selected(value):
+            mask = self.selected_mask.reshape(*self.selected_mask.shape, *([1]*(value.ndim-2)))
+            return value[rows[:, None], self.selected_indices]*mask
+        self.max_l, self.completion_max_l = model.max_l, model.completion_max_l
+        self.num_moments = (self.max_l+1)**2
+        self.k, k2 = selected(self.wave), selected(self.k2)
+        phase = torch.einsum('gkc,gnc->gkn', self.k, self.pack(positions))
+        self.co = phase.cos()*self.present[:, None, :]*self.selected_mask[..., None]
+        self.si = phase.sin()*self.present[:, None, :]*self.selected_mask[..., None]
+        self.smooth = torch.exp(-.5*self.width**2*k2)*self.selected_mask
+        self.harmonics = solid_harmonics(max(self.max_l, self.completion_max_l, 1), self.k)
+        inside = self.selected_mask[..., None]
+        self.radial = torch.exp(-.5*k2[..., None]*model.source_widths.to(positions).square())*inside
+        self.poisson = -selected(self.coulomb)
+        self.zn = ((self.pack(positions)-self.origin[:, None])*self.normal[:, None]).sum(-1)*self.present
+        self.counter_coulomb = selected(torch.view_as_real(-self.coulomb*self.counter_density))
+        self.kernels = coefficient_kernels(self, (2*math.pi)**1.5*self.width**3)
+
+    def pack(self, values):
+        result = values.new_zeros((len(self.counts), self.size, *values.shape[1:]))
+        result[self.batch, self.slot] = values
+        return result
+
+    def unpack(self, values):
+        return values[self.batch, self.slot]
+
+    def ramp(self, field, width=None):
+        """Fourier coefficients of the sawtooth of a normal field, smoothed to width, its jump at the plane."""
+        safe = torch.where(self.axial, self.order, torch.ones_like(self.order))
+        phase = -2*math.pi*safe*self.branch[:, None]
+        amplitude = field[:, None]*self.length[:, None]/(2*math.pi*safe)
+        width = self.width if width is None else width
+        amplitude = amplitude*torch.exp(-.5*width**2*self.k2)*self.axial
+        return torch.complex(-amplitude*phase.sin(), amplitude*phase.cos())
+
+    def counter_charge_sheet(self, model, data, positions):
+        """Gaussian sheet of charge Q_cc parallel to the slab, with its self, slab and neutral atom energies."""
+        n, zero = len(self.volume), self.volume.new_zeros(len(self.volume))
+        self.counter_charge = data['counter_charge'].reshape(-1).to(zero)
+        width = data['counter_charge_width'].reshape(-1).to(zero)
+        present = (width > 0) & self.slab
+        if bool(((self.counter_charge != 0) & ~present).any()):
+            raise ValueError('A counter charge needs a slab and a counter_charge_width')
+        width = torch.where(present, width, 1.)
+        rows = torch.arange(n, device=zero.device)
+        self.counter_center = data['counter_charge_fraction'].reshape(-1)[:, None]*self.cell[rows, self.axes]
+        phase = -torch.einsum('gkc,gc->gk', self.wave, self.counter_center)
+        profile = torch.exp(-.5*self.k2*width[:, None].square())*self.planar
+        self.counter_density = ((self.counter_charge*present/self.volume)[:, None]*profile
+                                * torch.complex(phase.cos(), phase.sin())*self.mask)
+        c = ((self.counter_center*self.normal).sum(-1)/self.length-self.branch_center+.5).remainder(1.)-.5
+        shift = (c[:, None]+torch.arange(-2., 3., device=zero.device))*self.length[:, None]
+        a = (-.5*self.length[:, None]-shift)/width[:, None]
+        b = (.5*self.length[:, None]-shift)/width[:, None]
+        unit = (.5*shift*(torch.erf(b/math.sqrt(2))-torch.erf(a/math.sqrt(2)))
+                + width[:, None]/math.sqrt(2*math.pi)*(torch.exp(-.5*a.square())-torch.exp(-.5*b.square()))).sum(-1)
+        self.counter_moment = self.counter_charge*unit*present
+        self.counter_width = width
+        species, energy = data['node_attrs'].argmax(-1), zero.clone()
+        table = model.neutral_atom_form_factors
+        # in constant potential MD the sheet stands for ions and acts through electrostatics only
+        overlap = model.counter_charge_overlap
+        for i in torch.nonzero(present).flatten().tolist():
+            sigma = float(width[i])
+            atoms = data['batch'] == i
+            rows = table[species[atoms].unique()]
+            covered = FORM_FACTOR_SPACING*(rows.shape[-1]-1-(rows != 0).flip(-1).int().argmax(-1))
+            if overlap and (bool((rows[:, 0] == 0).any()) or bool((covered < math.sqrt(2*TAIL)/sigma).any())):
+                raise ValueError('A counter charge needs the neutral atoms of every element: train on frames '
+                                 'with fourier_proto_potential')
+            m = torch.arange(1, int(math.sqrt(2*TAIL)/sigma*float(self.length[i])/(2*math.pi))+2,
+                             device=zero.device).to(zero)
+            waves = (2*math.pi*m/self.length[i])[:, None]*self.normal[i]
+            k2 = waves.square().sum(-1)
+            # the self energy and the overlap -Q_cc <phi_neutral>, over the +k half of the modes
+            energy[i] = FIELD_CONSTANT*self.counter_charge[i].square()/self.volume[i]*(torch.exp(-sigma**2*k2)/k2).sum()
+            if not overlap:
+                continue
+            coordinate = (k2.sqrt()/FORM_FACTOR_SPACING).clamp_max(table.shape[-1]-1.001)
+            left = coordinate.long()
+            form = (table[:, left]*(left+1-coordinate)+table[:, left+1]*(coordinate-left))[species[atoms]]
+            cosine = torch.cos((positions[atoms]-self.counter_center[i])@waves.T)
+            energy[i] = energy[i]-2*FIELD_CONSTANT*self.counter_charge[i]/self.volume[i]*(
+                torch.exp(-.5*sigma**2*k2)*(form*cosine).sum(0)).sum()
+        self.counter_energy = energy+.5*self.slab_factor*self.counter_moment.square()-self.field*self.counter_moment
+
+    def vacuum_level(self, state, num_sources):
+        """Vacuum potential of the charges above the slab, without the applied field: -(K/2V) times the second
+        moment of the planar charge density from the dipole correction plane, in closed form."""
+        L, V, sigma = self.length, self.volume, self.width
+        u = (self.zn+.5*L[:, None]).remainder(L[:, None])*self.present
+        width, length = torch.full_like(u, sigma), L[:, None]
+        mass, first, second, edge = window_moments(u, width, length)
+        m2 = (state[..., 0]*(second-sigma**2*mass)*self.present).sum(-1)
+        if self.max_l > 0:
+            # second moments of the multipoles, by parts from the ends of the window
+            scales = sigma**self.normal.new_tensor(component_orders(self.max_l))
+            planar = state[..., :self.num_moments]*(solid_harmonics(self.max_l, self.normal)*scales)[:, None, :]
+            start, end = window_derivatives(u, width, length, self.max_l-1) if self.max_l > 1 else (None, None)
+            for l in range(1, self.max_l+1):
+                if l == 1:
+                    integral = length.square()*edge-2*first
+                elif l == 2:
+                    integral = length.square()*end[1]-2*length*end[0]+2*mass
+                else:
+                    integral = length.square()*end[l-1]-2*length*end[l-2]+2*(end[l-3]-start[l-3])
+                m2 = m2+((-1)**l*integral*planar[..., l*l:(l+1)**2].sum(-1)*self.present).sum(-1)
+        u_cc = (((self.counter_center-self.origin)*self.normal).sum(-1)+.5*L).remainder(L)
+        m2 = m2+self.counter_charge*window_moments(u_cc, self.counter_width, L)[2]
+        amplitudes = state[..., self.num_moments:self.num_moments+num_sources].sum((-1, -2))
+        top = -FIELD_CONSTANT/(2*V)*m2-amplitudes*(2*math.pi)**1.5*sigma**3/V+self.vacuum_reference
+        return top*self.slab
+
+    def expand(self, value):
+        output = value.new_zeros((len(self.counts), self.k2.shape[1], value.shape[-1]))
+        return output.scatter_add(1, self.selected_indices[..., None].expand_as(value),
+                                  value*self.selected_mask[..., None])
+
+    def multipole_terms(self):
+        """Hessian of the multipoles and their drive by the counter charge and the field, (component, atom)."""
+        if not hasattr(self, 'hessian'):
+            self.hessian = moment_kernels(self)
+            slope = self.field-self.slab_factor*self.counter_moment
+            linear = (slope[:, None]*self.zn)[..., None]
+            if self.max_l > 0:
+                normal = (self.width*slope)[:, None]*self.normal
+                linear = torch.cat((linear, normal[:, None, :].expand(-1, self.size, -1)), -1)
+            drive = moment_projection(self.counter_coulomb, self)+F.pad(linear, (0, self.num_moments-linear.shape[-1]))
+            self.drive = (drive*self.present[..., None]).transpose(1, 2).flatten(1)
+        return self.hessian, self.drive
+
+
+def coefficient_kernels(space, source_volume):
+    """Fourier kernels of the Gaussian multipoles to max_l, then of the local amplitudes to completion_max_l."""
+    sigma, count = space.width, space.num_moments
+    scales = space.k.new_tensor([sigma**l for l in component_orders(max(space.max_l, space.completion_max_l))])
+    shapes = space.harmonics[..., :len(scales)]*scales
+    re, im = phase_factors(space.max_l, -1., space.k)
+    multipoles = (space.smooth*space.poisson)[..., None]*shapes[..., :count]
+    real, imag = [multipoles*re], [multipoles*im]
+    re, im = phase_factors(space.completion_max_l, 1., space.k)
+    for l in range(space.completion_max_l+1):
+        block = slice(l*l, (l+1)**2)
+        amplitudes = (space.radial*source_volume)[..., None]*shapes[..., None, block]
+        real.append((amplitudes*re[block]).flatten(-2))
+        imag.append((amplitudes*im[block]).flatten(-2))
+    ivol = space.volume.reciprocal()[:, None, None]
+    return torch.cat(real, -1)*ivol, torch.cat(imag, -1)*ivol
+
+
+def coefficient_contributions(state, space):
+    """Potential modes of the multipoles and of the local amplitudes, as (real, imag)."""
+    cosine, sine = torch.bmm(space.co, state), torch.bmm(space.si, state)
+    kr, ki = space.kernels
+    real = kr*cosine+ki*sine
+    imag = ki*cosine-kr*sine
+    count = space.num_moments
+    return (torch.stack((real[..., :count].sum(-1), imag[..., :count].sum(-1)), -1),
+            torch.stack((real[..., count:].sum(-1), imag[..., count:].sum(-1)), -1))
+
+
+def amplitude_spectrum(amplitudes, space):
+    """Potential modes of the local amplitudes, as (real, imag)."""
+    kr, ki = (kernel[..., space.num_moments:] for kernel in space.kernels)
+    cosine, sine = torch.bmm(space.co, amplitudes), torch.bmm(space.si, amplitudes)
+    return torch.stack(((kr*cosine+ki*sine).sum(-1), (ki*cosine-kr*sine).sum(-1)), -1)
+
+
+def point_modes(values, space):
+    """Fourier modes sum_i v_i exp(-ik.r_i) / V of values (graphs, atoms) on the atoms, as (real, imag)."""
+    cosine, sine = torch.bmm(space.co, values[..., None]), torch.bmm(space.si, values[..., None])
+    modes = space.expand(torch.cat((cosine, -sine), -1))
+    total = torch.stack(((space.k2 == 0)*values.sum(-1, keepdim=True), torch.zeros_like(space.k2)), -1)
+    return (modes+total)/space.volume[:, None, None]
+
+
+def moment_projection(total, space):
+    """Energy per multipole coefficient of the potential modes total, width^l R_lm(grad) phi on the density."""
+    count = space.num_moments
+    re, im = phase_factors(space.max_l, -1., space.k)
+    shape = space.smooth[..., None]*space.harmonics[..., :count]
+    a, b = shape*re, -shape*im
+    vr, vi = total[..., 0, None], total[..., 1, None]
+    sampled = torch.bmm(space.co.transpose(1, 2), vr*a+vi*b)+torch.bmm(space.si.transpose(1, 2), vr*b-vi*a)
+    return sampled*space.k.new_tensor([(-space.width)**l for l in component_orders(space.max_l)])
+
+
+def moment_kernels(space):
+    """Hessian of the electrostatic energy in the multipole coefficients, rows and columns (component, atom)."""
+    half, count, size = space.half_count, space.num_moments, space.size
+    re, im = phase_factors(space.max_l, -1., space.k)
+    scales = space.k.new_tensor([space.width**l for l in component_orders(space.max_l)])
+    shape = (space.harmonics[:, :half, :count]*scales)[..., None]
+    co, si = space.co[:, :half, None, :], space.si[:, :half, None, :]
+    modes = torch.cat((shape*(re[:, None]*co+im[:, None]*si), shape*(im[:, None]*co-re[:, None]*si)), 1).flatten(2)
+    weight = (2*space.half_mask*space.smooth[:, :half].square()*-space.poisson[:, :half]
+              / space.volume[:, None])
+    matrix = modes.transpose(1, 2)@(torch.cat((weight, weight), 1)[..., None]*modes)
+    dipole = [space.zn[:, None, :]]
+    if space.max_l > 0:
+        dipole.append((space.width*space.normal)[..., None].expand(-1, -1, size))
+    dipole = F.pad(torch.cat(dipole, 1), (0, 0, 0, count-min(count, 4))).flatten(1)
+    matrix = matrix+space.slab_factor[:, None, None]*dipole[..., None]*dipole[:, None, :]
+    present = space.present[:, None, :].expand(-1, count, -1).flatten(1)
+    return matrix*present[..., None]*present[:, None, :]
+
+
+def upstream_basis(moments, max_l):
+    """Multipoles in the basis of MACE-SCF, the solid harmonics of (y, z, x)."""
+    # on the CPU, so that no linear algebra of e3nn runs on the GPU
+    cycle = torch.tensor([[0., 1., 0.], [0., 0., 1.], [1., 0., 0.]], dtype=moments.dtype)
+    rotation = torch.block_diag(*[o3.Irrep(l, 1).D_from_matrix(cycle) for l in range(max_l+1)])
+    return moments@rotation.T.to(moments.device)

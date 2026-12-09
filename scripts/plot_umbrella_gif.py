@@ -109,10 +109,18 @@ def load_run(folder, reference_shift):
     return protocol, rows, steps, time_ps, traces
 
 
-def select_rows(steps, start, end, frames, interval):
-    candidates = np.flatnonzero((steps >= start) & (steps <= end))
+def trajectory_steps(path):
+    """MD steps of the frames in md.traj, which saves fewer steps than md.csv logs."""
+    with Trajectory(str(path)) as trajectory:
+        return [int(frame.info["restart"]["step"]) for frame in trajectory]
+
+
+def select_rows(steps, saved, start, end, frames, interval):
+    """Rows to animate, among those with a trajectory frame, and every row of the step range for the traces."""
+    scope = np.flatnonzero((steps >= start) & (steps <= end))
+    candidates = scope[np.isin(steps[scope], saved)]
     if not len(candidates):
-        raise ValueError("The requested step range contains no saved observations.")
+        raise ValueError("The requested step range contains no trajectory frames.")
     if interval is not None:
         chosen = [candidates[0]]
         for row in candidates[1:]:
@@ -120,11 +128,11 @@ def select_rows(steps, start, end, frames, interval):
                 chosen.append(row)
         if chosen[-1] != candidates[-1]:
             chosen.append(candidates[-1])
-        return np.asarray(chosen), candidates
+        return np.asarray(chosen), scope
     count = min(frames, len(candidates))
     selected = (np.array([candidates[-1]]) if count == 1 else
                 candidates[np.rint(np.linspace(0, len(candidates)-1, count)).astype(int)])
-    return selected, candidates
+    return selected, scope
 
 
 def load_matched_frames(path, wanted_steps, pair, reference_distances):
@@ -290,7 +298,8 @@ def main():
     font = configure_style(args.font)
     protocol, rows, steps, time_ps, traces = load_run(folder, REFERENCE_SHIFT_V)
     end = int(steps[-1]) if args.end_step is None else args.end_step
-    selected, scope = select_rows(steps, args.start_step, end, args.frames, args.step_interval)
+    saved = trajectory_steps(folder / "md.traj")
+    selected, scope = select_rows(steps, saved, args.start_step, end, args.frames, args.step_interval)
     pair = protocol["pair"]
     frames, error = load_matched_frames(folder / "md.traj", steps[selected], pair, traces[3, selected])
     if args.rotation == "auto":

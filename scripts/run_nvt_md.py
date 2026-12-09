@@ -10,7 +10,7 @@ plane, 6 A above the top Pt layer as stored in the structure file, only marks wh
     the voltage              dE/dQ = e<phi>_cc - mu    (from the electrode to the sheet plane),
     the drop                 Delta phi_vac-cc = (Phi - dE/dQ)/e,
     the electrode potential  U = Phi/e - 4.44 V vs SHE.
-and ions, the number of O that do not hold two H (0 while all of it is water).
+and ions, the number of ions in the water (0 while all of it is water, whatever adsorbs).
 A wall WALL_GAP above the water of the start frame keeps every molecule in the water.
 Replica k writes OUTPUT_ROOT/run_k/md.csv and md.traj; a later start continues every replica from its own md.traj.
 At the end: <U>_0 (the PZC of this ensemble), <dE/dQ>_0 and <Delta phi_vac-cc>_0 per replica and over all replicas,
@@ -29,6 +29,7 @@ for _name in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
 import numpy as np
 from ase import units
 from ase.constraints import FixCom, Hookean
+from ase.data import covalent_radii
 from ase.geometry import get_distances
 from ase.io import read
 from ase.io.trajectory import Trajectory
@@ -61,10 +62,18 @@ def jackknife(x, blocks=10):
 
 
 def ions(atoms):
-    """The number of O that do not hold two H, every H counted on its nearest O: 0 in water."""
-    o, h = (atoms.positions[atoms.numbers == z] for z in (8, 1))
-    owner = get_distances(h, o, cell=atoms.cell, pbc=atoms.pbc)[1].argmin(axis=1)
-    return int((np.bincount(owner, minlength=len(o)) != 2).sum())
+    """The number of ions in the water: O bonded to neither the electrode nor another O that do not hold two H, every
+    H counted on its nearest O unless it is adsorbed, bonded to the electrode and to no O. Water alone gives 0."""
+    z, radii = atoms.numbers, 1.2*covalent_radii[atoms.numbers]
+    distances = get_distances(atoms.positions, cell=atoms.cell, pbc=atoms.pbc)[1]
+    bonded = (distances < radii[:, None]+radii) & (distances > 0.)
+    o = np.flatnonzero(z == 8)
+    if not len(o):
+        return 0
+    h = np.flatnonzero((z == 1) & (bonded[:, o].any(1) | ~bonded[:, ~np.isin(z, [1, 8])].any(1)))
+    held = np.bincount(distances[np.ix_(h, o)].argmin(1), minlength=len(o))
+    alone = ~bonded[np.ix_(o, np.flatnonzero(z != 1))].any(1)
+    return int(((held != 2) & alone).sum())
 
 
 def calculator():

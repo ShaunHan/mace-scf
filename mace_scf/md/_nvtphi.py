@@ -10,20 +10,11 @@ from mace_scf.calculators.volt import SHE_ABSOLUTE_V
 
 
 class NVTPhiMixin:
-    """Thermopotentiostat on the electrode charge Q, the energy-conjugate of the cell voltage.
+    """Thermopotentiostat on the electrode charge Q at cell voltage V* (Deissenbeck et al., PRL 126, 136803).
 
-    Q and the counter charge -Q are extended coordinates of Omega(R, Q) = E(R, Q, -Q) - e V* Q (Deissenbeck et
-    al., PRL 126, 136803), with V = dE/dQ. At fixed R, before every step, Q makes the Ornstein-Uhlenbeck
-    move Q' = Q - C0 (V - V*) (1 - g) + sqrt(kT C0 (1 - g^2)) xi, g = exp(-dt/tauphi), whose stationary weight is
-    exp(-Omega/kT) for any C0 when dt << tauphi, and at any dt when V is linear in Q with slope 1/C0. U_SHE =
-    WF/e - 4.44 V and Delta = WF - eV, so a target U* runs at
-    V* = 4.44 V + U* - <Delta>/e. Delta, the potential of the vacuum over the counter charge, is the drop across the
-    water beyond the counter charge and its surface. It fluctuates with the water and only its mean enters V*,
-    which stays constant while the run samples. <Delta> is given (she_offset), or it is the time average of Delta
-    over alignment_time at constant potential, then frozen; alignment_time 0 takes Delta of the first frame. At
-    fixed V* the average of Delta continues (sampled_offset): the run samples <U> = V* + <Delta>/e - 4.44 V
-    (sampled_potential), and that <Delta> is the she_offset of the next run. With frozen = True the charge stays
-    fixed and the averages wait.
+    Before every step Q makes the Ornstein-Uhlenbeck move Q' = Q - C0 (V - V*) (1 - g) + sqrt(kT C0 (1 - g^2)) xi,
+    g = exp(-dt/tauphi). A target U* vs SHE runs at V* = 4.44 V + U* - <Delta>, Delta = WF - eV, with <Delta> given
+    (she_offset) or averaged over alignment_time.
     """
 
     def _set_potentiostat_parameters(
@@ -38,13 +29,7 @@ class NVTPhiMixin:
         she_offset: Optional[float] = None,
         alignment_time: float = 1000.0 * units.fs,
     ) -> None:
-        """Store controller settings before ASE's constructor can call todict.
-
-        Either give cell_voltage (V*, absolute ensemble) or target_potential
-        (U* vs SHE). With target_potential, she_offset fixes <Delta>; when it
-        is None, <Delta> is the time average over alignment_time at constant
-        potential, then frozen.
-        """
+        """Stores the settings before ASE's constructor can call todict: cell_voltage (V*) or target_potential."""
         if not np.isfinite([capacitance, time_constant]).all() or capacitance <= 0.0 or time_constant <= 0.0:
             raise ValueError("capacitance and time_constant must be finite and positive")
         if not np.isfinite(temperature_K) or temperature_K < 0.0:
@@ -85,7 +70,6 @@ class NVTPhiMixin:
         if self.mean_offset is None and self.cell_voltage is None:
             self.mean_offset = self._observation("she_offset")
 
-    # ----------------------------------------------------------------- state
     def _counter_charge(self) -> float:
         value = self.atoms.info.get(self.counter_charge_key, 0.0)
         return float(np.asarray(value).reshape(-1)[0])
@@ -135,7 +119,6 @@ class NVTPhiMixin:
         energy = self.atoms.get_potential_energy(apply_constraint=False)
         return float(energy) - self.target_cell_voltage * self.electrode_charge
 
-    # ------------------------------------------------------------- controller
     def _normal(self) -> float:
         value = np.asarray([self._phi_rng.standard_normal()], dtype=float)
         self._phi_comm.broadcast(value, 0)

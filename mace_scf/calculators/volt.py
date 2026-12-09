@@ -12,18 +12,9 @@ SHE_ABSOLUTE_V = 4.44  # Trasatti's absolute SHE potential at 298.15 K, IUPAC
 class MACEVoltCalculator(Calculator):
     """ASE calculator of a PotentialResponse model at the total charge, counter charge and field in atoms.info.
 
-    A slab is periodic along two cell vectors. Along the third, atoms.info gives as fractions the dipole
-    correction plane (dipole_correction_fraction) and the counter charge sheet (counter_charge_fraction, of
-    width counter_charge_width); info_keys maps these names to other keys of atoms.info, as the info_keys of a
-    training config do. The model measures heights from the plane half a cell from the dipole correction plane
-    with the positions as they are, so the atoms must lie within half a cell of that plane, not in another
-    periodic image of it. With constant_potential the counter charge stands for solvated ions and acts through
-    electrostatics only. With insulating_atom_charge_constraint every insulating atom, one whose bands have no
-    states at its neutral level, keeps the electrons its bands hold in the neutral cell: its bands take no charge
-    from the cell or the sheet (PotentialResponse.forward), so the liquid of a cell with a metal electrode stays
-    insulating at every voltage, and the neutral cell without a sheet is the model unchanged. With band_edges it
-    also returns the valence band maximum, the conduction band minimum and the band gap. A model of spin-polarized
-    data also returns the magnetic moments of the atoms (magmoms) and of the cell (magmom), in Bohr magnetons.
+    A slab gives the dipole correction plane and the counter charge sheet as fractions along its non-periodic axis.
+    With constant_potential the counter charge acts through electrostatics only, and with
+    insulating_atom_charge_constraint the insulating atoms keep their charge of the neutral cell.
     """
 
     implemented_properties = ['energy', 'free_energy', 'forces', 'dipole', 'charges', 'fermi_level',
@@ -70,7 +61,6 @@ class MACEVoltCalculator(Calculator):
             if missing:
                 raise ValueError(f'A slab needs {missing} in atoms.info, as fractions along its non-periodic axis')
             if self.atoms.pbc.sum() == 2:
-                # One cell off, the cell voltage and the work function are volts off and dV/dQ ten times too large.
                 axis = int(np.flatnonzero(~self.atoms.pbc)[0])
                 center = (float(self.atoms.info[keys['dipole_correction_fraction']])+.5) % 1.
                 if np.abs(self.atoms.get_scaled_positions(wrap=False)[:, axis]-center).max() > .5:
