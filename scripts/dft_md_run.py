@@ -26,9 +26,10 @@ from ase.io import read
 from ase.md.velocitydistribution import MaxwellBoltzmannDistribution, Stationary
 
 # ------------------------------ user settings ------------------------------ #
+DIR_NAME = '/gpfs/projects/qm_inorganics/electrocatalysis/IrO2_110/dft_md'
 RUN_INDEX = int(sys.argv[1])                    # the P2 run: its start frame and U*
-ATOMS_FILE = 'PtOH_111_md_start.xyz'            # P2's start frames
-OUTPUT = f'dft_md_{RUN_INDEX}'
+ATOMS_FILE = f'{DIR_NAME}/PtOH_111_mdstart_0_19.xyz'            # P2's start frames
+OUTPUT = f'{DIR_NAME}/dft_md_{RUN_INDEX}'
 U_MIN, U_MAX, N_RUNS = 0.28, 0.78, 20           # V vs SHE: P2's ladder of U*
 SHE_OFFSET = None                               # V: None: <Delta> of the first ALIGN_PS; 3.65: P2's own V*
 ALIGN_PS = 1.0                                  # ps
@@ -42,13 +43,12 @@ COMMAND = 'env PYTHONPATH="$VASP_PLUGIN_PYTHONPATH" mpirun -x PYTHONPATH vasp_st
 SHE_ABSOLUTE_V = 4.44                           # absolute SHE potential (Trasatti, IUPAC)
 # -------------------------------------------------------------------------- #
 # make_vasp_calculator of scripts/dft_runs.py for a slab with the plug-in, run as Langevin MD.
-INCAR = dict(xc='rpbe', encut=550, algo='normal', ibrion=0, isif=2, ncore=32, ediff=1e-6, isym=0, amix=0.1, bmix=0.5,
-             amin=0.01, lmaxmix=4, lreal='auto', ismear=-1, sigma=0.1, ivdw=11, prec='normal', ispin=1, nelm=300,
-             lwave=True, lasph=True, lcharg=False, lvtot=False, lvhar=True, ldipol=False, idipol=0, efield=0.,
+INCAR = dict(xc='rpbe', encut=550, algo='fast', ibrion=0, isif=2, ncore=16, ediff=1e-6, kpar=10, isym=0, amix=0.1, bmix=0.5,
+             amin=0.01, lmaxmix=4, maxmix=40, lreal='auto', ismear=-1, sigma=0.1, ivdw=11, prec='normal', ispin=1, nelm=300,
+             nelmin=4, lwave=True, lasph=True, lcharg=False, lvtot=False, lvhar=True, ldipol=False, idipol=0, efield=0.,
              mdalgo=3, potim=TIMESTEP_FS, tebeg=TEMPERATURE_K, command=COMMAND,
              custom={'plugins/local_potential': '.TRUE.', 'wrt_potential': 'hartree ionic',
                      'plugins/force_and_stress': '.TRUE.', 'lvacpotav': '.FALSE.', 'plugins/occupancies': '.TRUE.'})
-
 
 def start():
     """P2's start of run RUN_INDEX, moved as dft_runs.py moves a frame (dipole plane at 0.5), and the geometry of the
