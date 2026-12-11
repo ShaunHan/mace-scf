@@ -57,10 +57,10 @@ MAX_CHARGE_E = 1.0                              # Stop a run if the mean |Q| of 
 # lower when the liquid takes charge. In md.csv at every trajectory frame; a run stops below MIN_ELECTRODE_SHARE
 # (0 never stops).
 MIN_ELECTRODE_SHARE = 0.0
-# True: every insulating atom, one whose learned local density of states has no states at its neutral level (the
-# water), keeps the electrons its bands hold in the neutral cell. The charge of the cell then goes to the metallic
-# atoms, those that have states there (the electrode), and the liquid stays insulating at every voltage. The neutral
-# cell is the model as trained. False runs the model as trained.
+# True: the charge of the cell acts on the band states of an atom within 1.5 eV of its neutral level only (the
+# states of the electrode). The band states further away, the valence and conduction bands of an insulating atom
+# (the water), keep their electrons of the neutral cell, so the liquid insulates at every voltage. The neutral cell
+# is the model as trained. False runs the model as trained.
 INSULATING_ATOM_CHARGE_CONSTRAINT = True
 SHE_ABSOLUTE_V = 4.44                           # absolute SHE potential (Trasatti, IUPAC)
 # -------------------------------------------------------------------------- #
@@ -121,7 +121,7 @@ def charge_check(atoms, step, dq=2.e-3):
         raise RuntimeError(f'Stopped at step {step}: dV/dQ = {(vp-vm)/(2*dq):.1f} V/e at Q = {charge:+.3f} e, stiffer '
                            f'than the empty capacitor ({empty:.1f} V/e): the electrode has no states for its charge '
                            '(with INSULATING_ATOM_CHARGE_CONSTRAINT, its atoms are insulating)')
-    if share < MIN_ELECTRODE_SHARE:
+    if MIN_ELECTRODE_SHARE > 0. and share < MIN_ELECTRODE_SHARE:
         raise RuntimeError(f'Stopped at step {step}: dielectric breakdown at Q = {charge:+.3f} e, the electrode holds '
                            f'{share:.0%} of its charge (dWF/dQ = {(wp-wm)/(2*dq):.3f}, dV/dQ = {(vp-vm)/(2*dq):.3f} '
                            'V/e) and the liquid takes the rest')

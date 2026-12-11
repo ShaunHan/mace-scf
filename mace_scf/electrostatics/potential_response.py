@@ -11,7 +11,8 @@ from mace.modules.utils import prepare_graph
 from mace.tools.scatter import scatter_sum
 from torch import nn
 
-from .atomic_response import ENERGY_RANGE, RESOLUTION, AtomicResponse, gaussian_step
+from .atomic_response import (ENERGY_RANGE, INSULATING_LEVEL_RANGE, RESOLUTION, AtomicResponse,
+                              gaussian_step)
 from .fourier_space import (FORM_FACTOR_GRID, FourierSpace, amplitude_spectrum, coefficient_contributions,
                             component_orders, moment_projection, point_modes, upstream_basis)
 
@@ -168,8 +169,10 @@ class PotentialResponse(ScaleShiftMACE):
         D(p, mu) = -p.Kp/2 - mu Q - sum_i A_i(b_i + v_i - (Kp)_i - mu). Returns the state, the energy of the response
         and the levels of the atoms.
 
-        With rest, the levels of the atoms in the neutral cell, the bands of an insulating atom keep their charge of
-        the neutral cell (insulating atom charge constraint).
+        With rest, the levels of the atoms in the neutral cell, the band states of an atom further than
+        INSULATING_LEVEL_RANGE from its neutral level keep their electrons of the neutral cell: the bands of an
+        insulating atom stay closed, the states at the neutral level of a metallic atom answer as trained
+        (insulating atom charge constraint).
         """
         bias, dd_dE, coefficients, d0, amplitudes, band_offset, opening, splitting, background = response
         mask, size, count = space.present, space.size, space.num_moments
@@ -181,25 +184,44 @@ class PotentialResponse(ScaleShiftMACE):
         drive_q = drive_q*mask
         base = (bias+drive_q)*mask
         origin = self.response.origin(bias, band_offset)*mask
-        kept = kept_integral = torch.zeros_like(origin)
+        empty = torch.zeros_like(background)
+
+        def bands(delta, reach=None):
+            """Charge, density of states and energy of the band states of every atom at the level delta from its
+            neutral level; with reach, of the states within reach of the neutral level."""
+            reached = delta if reach is None else delta.clamp(-reach, reach)
+            dq, n = self.response.charge(coefficients, reached+origin, opening, empty, origin=origin,
+                                         splitting=splitting)
+            integral = self.response.energy(coefficients, reached+origin, origin, opening, empty, splitting)
+            return dq, n*(reached == delta), integral+dq*(delta-reached)
+
         if rest is not None:
-            metallic, empty = (self.response.metallic(coefficients, origin, opening, splitting),
-                               torch.zeros_like(background))
-            kept = (1.-metallic)*self.response.charge(coefficients, rest+origin, opening, empty, origin=origin,
-                                                      splitting=splitting)[0]
-            kept_integral = (1.-metallic)*self.response.energy(coefficients, rest+origin, origin, opening, empty,
-                                                               splitting)-kept*rest
-            coefficients = coefficients*metallic[..., None]
+            # what the band states beyond the range hold in the neutral cell
+            (all_dq, _, all_integral), (dq, _, integral) = bands(rest), bands(rest, INSULATING_LEVEL_RANGE)
+            kept = all_dq-dq
+            kept_integral = all_integral-integral-kept*rest
+
+        def charges_at(delta):
+            """Charge and density of states of every atom at the level delta from its neutral level."""
+            if rest is None:
+                return self.response.charge(coefficients, delta+origin, opening, background, origin=origin,
+                                            splitting=splitting)
+            dq, n, _ = bands(delta, INSULATING_LEVEL_RANGE)
+            return dq+kept+background*delta, n+background
+
+        def energy_at(delta):
+            """Integral of the charge of every atom over its level, from its neutral level to delta."""
+            if rest is None:
+                return self.response.energy(coefficients, delta+origin, origin, opening, background, splitting)
+            return (bands(delta, INSULATING_LEVEL_RANGE)[2]+kept*delta+kept_integral
+                    + .5*background*delta.square())
 
         def dual(p, mu, kp):
             delta = (base-kp-mu[:, None])*mask
-            held = self.response.energy(coefficients, delta+origin, origin, opening, background, splitting)
-            return -.5*(p*kp).sum(-1)-mu*charge-((held+kept*delta)*mask).sum(-1)
+            return -.5*(p*kp).sum(-1)-mu*charge-(energy_at(delta)*mask).sum(-1)
 
         def linearized(delta):
-            dq, n = self.response.charge(coefficients, delta+origin, opening, background, origin=origin,
-                                         splitting=splitting)
-            dq = dq+kept
+            dq, n = charges_at(delta)
             return *solve_charges(effective, drive_q, (dq-n*delta)*mask, n*mask, bias, charge, mask), dq*mask
         with torch.no_grad():
             p, mu, _ = linearized(torch.zeros_like(mask))
@@ -232,9 +254,7 @@ class PotentialResponse(ScaleShiftMACE):
         level = (bias+drive_q-(effective@charges[..., None]).squeeze(-1)-mu[:, None])*mask
         moments = charges if screening is None else torch.cat((charges, screened_moments(charges, d0, screening)), -1)
         field = applied+drive-(kernel@moments[..., None]).squeeze(-1)
-        held = self.response.energy(coefficients, level+origin, origin, opening, background, splitting)
-        held = held+kept_integral+kept*level
-        energy = ((charges*level-held-bias*charges).sum(-1)
+        energy = ((charges*level-energy_at(level)-bias*charges).sum(-1)
                   + .5*((moments[:, size:]-d0)*field[:, size:]).sum(-1)-(moments*applied).sum(-1))
         state = torch.cat((moments.reshape(len(mask), count, size).transpose(1, 2), amplitudes), -1)
         return state, energy, level

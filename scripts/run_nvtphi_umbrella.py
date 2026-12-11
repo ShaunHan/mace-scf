@@ -5,7 +5,6 @@ import json
 import multiprocessing as mp
 import os
 import traceback
-from collections import deque
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -42,26 +41,33 @@ RELAX_STEPS, ALIGN_STEPS = 4000, 80000          # 2 ps at Q = 0, then 40 ps at c
 # <Delta> in V. None: each run measures its own over ALIGN_STEPS, then holds V* fixed. A number skips the alignment
 # and gives every run the same V*.
 SHE_OFFSET = None
-EQUIL_STEPS, SAMPLE_STEPS = 800, 4000           # 0.4 ps + 2 ps per window, 47 windows: 155 to 165 ps per run.
+APPROACH_STEPS = 800                            # 0.4 ps per center on the way to the first window.
+# 2 ps + 2.6 ps per window, 47 windows: 260 to 265 ps per run. After a move of the center the pair relaxes in 1.5 ps
+# where the bond forms (1.6 to 2.0 A).
+EQUIL_STEPS, SAMPLE_STEPS = 4000, 5200
 TEMPERATURE_K, TIMESTEP_FS, FRICTION_PER_FS = 300.0, 0.5, 0.01
 LOGINTERVAL, TRAJECTORY_INTERVAL, SEED = 20, 400, 7777   # 10 fs records, 0.2 ps frames (the restart points).
-# Stops for an instability only. Q is the charge of the cell: the electrode's own plus 1 e for every proton the
-# reaction has released into the water, which the sheet balances; its mean over the last ps is tested.
-MAX_CHARGE_E, MAX_TEMPERATURE_K, MAX_FORCE_EV_A = 3.0, 1000.0, 100.0
-# The share of its charge the electrode holds, (dWF/dQ)/(dV/dQ) at fixed atoms: 1 while the liquid insulates,
-# lower when the liquid takes charge. Stored in charge_response.json and in every trajectory frame; a run stops
-# below MIN_ELECTRODE_SHARE (0 never stops).
-MIN_ELECTRODE_SHARE = 0.0
-# True: every insulating atom, one whose learned local density of states has no states at its neutral level (the
-# water), keeps the electrons its bands hold in the neutral cell. The charge of the cell then goes to the metallic
-# atoms, those that have states there (the electrode), and the liquid stays insulating at every voltage. The neutral
-# cell is the model as trained. False runs the model as trained.
+# A run is unstable when the temperature or a force passes these, or an atom crosses the vacuum. Neither comes near
+# in a thermal state at 300 K: the temperature of the cell fluctuates by 20 K and the forces stay below 15 eV/A.
+MAX_TEMPERATURE_K, MAX_FORCE_EV_A = 1000.0, 100.0
+# An unstable run goes back REWIND_STEPS (1 ps) in its trajectory and continues from there with new random forces,
+# at most REWINDS times; run.log names every rewind. 0 stops the run instead.
+REWINDS, REWIND_STEPS = 3, 2000
+# True: the charge of the cell acts on the band states of an atom within 1.5 eV of its neutral level only (the
+# states of the electrode, the state a proton in the water gives its electron from). The band states further
+# away, the valence and conduction bands of an insulating atom (the water), keep their electrons of the neutral
+# cell, so the liquid insulates at every voltage. The neutral cell is the model as trained. False runs the model
+# as trained.
 INSULATING_ATOM_CHARGE_CONSTRAINT = True
 # -------------------------------------------------------------------------- #
 PHYSICAL = ('TARGET_U_SHE DIPOLE_CORRECTION_FRACTION COUNTER_CHARGE_FRACTION COUNTER_CHARGE_WIDTH CAPACITANCE '
             'TAUPHI_FS FIXED_DEPTH WALL_GAP WALL_K O2_BOND PAIR_CUTOFF R_MIN R_MAX WINDOW_SPACING UMBRELLA_K '
-            'RELAX_STEPS ALIGN_STEPS SHE_OFFSET EQUIL_STEPS SAMPLE_STEPS TEMPERATURE_K TIMESTEP_FS '
+            'RELAX_STEPS ALIGN_STEPS SHE_OFFSET APPROACH_STEPS EQUIL_STEPS SAMPLE_STEPS TEMPERATURE_K TIMESTEP_FS '
             'FRICTION_PER_FS LOGINTERVAL SEED INSULATING_ATOM_CHARGE_CONSTRAINT').split()
+
+
+class Unstable(RuntimeError):
+    pass
 
 
 def plain(value):
@@ -229,7 +235,7 @@ def make_stages(distance):
     stages = [dict(stage='relax', window=-1, center_A=float(distance), steps=RELAX_STEPS)]
     if SHE_OFFSET is None:
         stages.append(dict(stage='align', window=-1, center_A=float(distance), steps=ALIGN_STEPS))
-    stages += [dict(stage='approach', window=-1, center_A=float(center), steps=EQUIL_STEPS) for center in approach]
+    stages += [dict(stage='approach', window=-1, center_A=float(center), steps=APPROACH_STEPS) for center in approach]
     for window, center in enumerate(centers):
         stages += [dict(stage=f'{direction} {phase}', window=window, center_A=float(center), steps=steps)
                    for phase, steps in (('equil', EQUIL_STEPS), ('sample', SAMPLE_STEPS))]
@@ -250,8 +256,8 @@ def make_calculator(model_file):
 def charge_check(atoms, dq=2.e-3):
     """The charge response at the current Q by central difference. While the liquid insulates, the charge stays on
     the electrode and the vacuum over the sheet follows it: dWF/dQ = dV/dQ (Gauss). Their ratio is the share of its
-    charge the electrode holds; it falls when the liquid takes charge (dielectric breakdown) and must stay above
-    MIN_ELECTRODE_SHARE."""
+    charge the electrode holds, stored in charge_response.json and with every trajectory frame; it falls when the
+    liquid takes charge."""
     charge, values = float(atoms.info['total_charge']), []
     for q in (charge-dq, charge+dq, charge):               # the last evaluation leaves the calculator at the run's Q
         atoms.info.update(total_charge=q, counter_charge=-q)
@@ -263,20 +269,32 @@ def charge_check(atoms, dq=2.e-3):
                   dV_dQ_V_per_e=(vp-vm)/(2*dq), dWF_dQ_V_per_e=(wp-wm)/(2*dq))
     result['electrode_share'] = result['dWF_dQ_V_per_e']/result['dV_dQ_V_per_e']
     # No cell is stiffer than the empty capacitor between the sheet and the nearest atom of the electrode (not H or
-    # O), dV/dQ = d/(eps0 A). One that is has no states for its charge: with INSULATING_ATOM_CHARGE_CONSTRAINT, a
-    # model whose electrode atoms are insulating.
+    # O), dV/dQ = d/(eps0 A): one that is has no states for its charge.
     axis, _, length = open_axis(atoms)
     f = atoms.get_scaled_positions(wrap=False)[~np.isin(atoms.numbers, [1, 8]), axis]
     gap = np.abs((f-atoms.info['counter_charge_fraction']+.5) % 1.-.5).min()*length
     result['empty_capacitor_V_per_e'] = float(180.9513*gap*length/atoms.cell.volume)
-    if result['dV_dQ_V_per_e'] > result['empty_capacitor_V_per_e']:
-        raise RuntimeError(f'The cell is stiffer than its empty capacitor at Q = {charge:+.3f} e: the electrode has '
-                           'no states for its charge (with INSULATING_ATOM_CHARGE_CONSTRAINT, its atoms are '
-                           f'insulating); {result}')
-    if result['electrode_share'] < MIN_ELECTRODE_SHARE:
-        raise RuntimeError(f'Dielectric breakdown at Q = {charge:+.3f} e: the electrode holds '
-                           f'{result["electrode_share"]:.0%} of its charge and the liquid takes the rest; {result}')
     return result
+
+
+def rewind(directory):
+    """Drops the last REWIND_STEPS of the trajectory of an unstable run, which then resumes there with new random
+    forces. Returns the number of rewinds of the run, or None when REWINDS are used up."""
+    path, frames = directory/'md.traj', []
+    if path.exists():
+        with Trajectory(path) as trajectory:
+            frames = list(trajectory)
+    if not frames or frames[-1].info['restart'].get('rewinds', 0) >= REWINDS:
+        return None
+    last = frames[-1].info['restart']
+    count = last.get('rewinds', 0)+1
+    kept = [frame for frame in frames if frame.info['restart']['step'] <= last['step']-REWIND_STEPS] or frames[:1]
+    kept[-1].info['restart'].update(rng=None, rewinds=count)
+    with Trajectory(path.with_suffix('.tmp'), 'w') as trajectory:
+        for frame in kept:
+            trajectory.write(frame)
+    os.replace(path.with_suffix('.tmp'), path)
+    return count
 
 
 def simulate(source, index, replica, model_file, model_sha, directory):
@@ -293,7 +311,6 @@ def simulate(source, index, replica, model_file, model_sha, directory):
         return json.dumps(value, sort_keys=True, default=plain)
     run_id = hashlib.sha256(canonical(identity).encode()).hexdigest()
     config, traj_path, csv_path = (directory/name for name in ('run.json', 'md.traj', 'md.csv'))
-    rng = np.random.default_rng(np.random.SeedSequence([SEED, index, replica]))
     state = None
     if config.exists():
         stored = json.loads(config.read_text())
@@ -313,8 +330,11 @@ def simulate(source, index, replica, model_file, model_sha, directory):
         write_json(config, dict(identity, run_id=run_id, driver_sha256=sha256(__file__), pair_kind=kind,
                                 model_file=str(model_file)))
     stage_id, done = (0, 0) if state is None else (state['stage'], state['done'])
+    rewinds = 0 if state is None else state.get('rewinds', 0)
+    rng = np.random.default_rng(np.random.SeedSequence([SEED, index, replica, rewinds]))
     if state is not None:
-        rng.bit_generator.state = state['rng']
+        if state['rng'] is not None:                     # None: the first frame after a rewind
+            rng.bit_generator.state = state['rng']
         if done >= stages[stage_id]['steps']:
             stage_id, done = stage_id+1, 0
         if csv_path.exists():
@@ -333,8 +353,10 @@ def simulate(source, index, replica, model_file, model_sha, directory):
     if state is None:
         # The run starts cold and the thermostat heats it during the relax: a frame that is not from this model
         # releases energy in its first 0.1 ps, on top of thermal velocities up to 500 K.
-        response = charge_check(atoms)   # at Q = 0: dE/dQ must equal the cell voltage, and dV/dQ be positive
-        if abs(response['dE_dQ_fd_V']-response['cell_voltage_V']) > 5.e-3 or response['dV_dQ_V_per_e'] <= 0.:
+        # at Q = 0: dE/dQ must equal the cell voltage, and dV/dQ lie between zero and that of the empty capacitor
+        response = charge_check(atoms)
+        if (abs(response['dE_dQ_fd_V']-response['cell_voltage_V']) > 5.e-3
+                or not 0. < response['dV_dQ_V_per_e'] <= response['empty_capacitor_V_per_e']):
             raise RuntimeError(f'Charge response fails: {response}')
         write_json(directory/'charge_response.json', response)
     with ExitStack() as stack:
@@ -349,7 +371,6 @@ def simulate(source, index, replica, model_file, model_sha, directory):
         trajectory = stack.enter_context(Trajectory(traj_path, 'a'))
         stream = stack.enter_context(csv_path.open('a', newline='', buffering=1))
         writer, last = None, -1 if state is None else state['step']
-        recent = deque(maxlen=max(round(1000./(LOGINTERVAL*TIMESTEP_FS)), 1))   # the charges of the last ps
         start = dyn.nsteps-done
 
         def record():
@@ -360,12 +381,11 @@ def simulate(source, index, replica, model_file, model_sha, directory):
             stage, r = stages[stage_id], atoms.calc.results
             energy = float(atoms.get_potential_energy(apply_constraint=False))
             forces, temperature, charge = atoms.get_forces(md=True), float(atoms.get_temperature()), dyn.electrode_charge
-            recent.append(charge)
-            mean_charge = float(np.mean(recent))
-            if (not np.isfinite(forces).all() or np.linalg.norm(forces, axis=1).max() > MAX_FORCE_EV_A
-                    or temperature > MAX_TEMPERATURE_K or abs(mean_charge) > MAX_CHARGE_E):
-                raise RuntimeError(f'Stopped at step {dyn.nsteps}: T = {temperature:.0f} K, <Q> = {mean_charge:+.3f} e '
-                                   'over the last ps or a force is out of range; inspect the last records')
+            largest = np.linalg.norm(forces, axis=1).max()
+            if not largest <= MAX_FORCE_EV_A:
+                raise Unstable(f'step {dyn.nsteps}: a force of {largest:.0f} eV/A, above {MAX_FORCE_EV_A:.0f}')
+            if temperature > MAX_TEMPERATURE_K:
+                raise Unstable(f'step {dyn.nsteps}: T = {temperature:.0f} K, above {MAX_TEMPERATURE_K:.0f}')
             _, umbrella, distance = bias.evaluate(atoms)
             h3o, oh, surface = protons(atoms)
             row = dict(step=dyn.nsteps, time_fs=dyn.nsteps*TIMESTEP_FS, stage=stage['stage'], window=stage['window'],
@@ -390,7 +410,7 @@ def simulate(source, index, replica, model_file, model_sha, directory):
             frame = atoms.copy()
             frame.set_constraint([])
             frame.info.update(electrode_share=response['electrode_share'], dV_dQ_V_per_e=response['dV_dQ_V_per_e'])
-            frame.info['restart'] = dict(step=dyn.nsteps, stage=stage_id, done=dyn.nsteps-start,
+            frame.info['restart'] = dict(step=dyn.nsteps, stage=stage_id, done=dyn.nsteps-start, rewinds=rewinds,
                                          rng=rng.bit_generator.state, potentiostat=dyn.potentiostat_state())
             trajectory.write(frame, energy=energy, forces=forces)
 
@@ -403,7 +423,12 @@ def simulate(source, index, replica, model_file, model_sha, directory):
             start = dyn.nsteps-done
             print(f'{index}/{replica} {stage["stage"]} w{stage["window"]}: center {bias.center:.2f} A, '
                   f'{stage["steps"]-done} steps', flush=True)
-            dyn.run(stage['steps']-done)
+            try:
+                dyn.run(stage['steps']-done)
+            except ValueError as error:
+                if 'slab' not in str(error):
+                    raise
+                raise Unstable(f'step {dyn.nsteps}: an atom crossed the vacuum') from error
             stage_id, done = stage_id+1, 0
     print(f'Complete at step {dyn.nsteps}: held V* = {dyn.target_cell_voltage:.3f} V and sampled <U> = '
           f'{dyn.sampled_potential:+.3f} V vs SHE with <Delta> = {dyn.sampled_offset:.3f} V', flush=True)
@@ -419,11 +444,19 @@ def run_one(source, index, replica, model_file, model_sha, directory):
         raise RuntimeError(f'{lock} exists: another run is active there, or one was killed; delete it to resume') from None
     try:
         with open(directory/'run.log', 'a', buffering=1) as log, redirect_stdout(log), redirect_stderr(log):
-            try:
-                simulate(source, index, replica, model_file, model_sha, directory)
-            except Exception:
-                traceback.print_exc()
-                raise
+            while True:
+                try:
+                    simulate(source, index, replica, model_file, model_sha, directory)
+                    break
+                except Unstable as error:
+                    count = rewind(directory)
+                    if count is None:
+                        traceback.print_exc()
+                        raise
+                    print(f'Unstable at {error}; rewind {count} of {REWINDS}', flush=True)
+                except Exception:
+                    traceback.print_exc()
+                    raise
     finally:
         lock.unlink(missing_ok=True)
     return index, replica

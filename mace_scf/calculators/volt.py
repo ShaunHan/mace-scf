@@ -14,7 +14,7 @@ class MACEVoltCalculator(Calculator):
 
     A slab gives the dipole correction plane and the counter charge sheet as fractions along its non-periodic axis.
     With constant_potential the counter charge acts through electrostatics only, and with
-    insulating_atom_charge_constraint the insulating atoms keep their charge of the neutral cell.
+    insulating_atom_charge_constraint the bands of an insulating atom keep their electrons of the neutral cell.
     """
 
     implemented_properties = ['energy', 'free_energy', 'forces', 'dipole', 'charges', 'fermi_level',

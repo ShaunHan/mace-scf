@@ -21,6 +21,9 @@ ENERGY_RANGE = 10.
 RESOLUTION = 0.1
 # a Gaussian step is one or zero beyond REACH energy spacings, to 1e-17
 REACH = 6
+# insulating atom charge constraint: the band states of an atom further than this (eV) from its neutral level keep
+# their electrons of the neutral cell
+INSULATING_LEVEL_RANGE = 1.5
 
 
 def positive(x):
@@ -180,12 +183,6 @@ class AtomicResponse(nn.Module):
     def origin(self, bias, band_offset):
         """Neutral level of every atom on its energy grid."""
         return band_offset-bias
-
-    def metallic(self, coefficients, origin, opening, splitting=None):
-        """1 for an atom with band states at its neutral level, 0 for one whose neutral level lies in a gap."""
-        states = self.charge(coefficients, origin, opening, torch.zeros_like(origin), origin=origin,
-                             splitting=splitting)[1]
-        return -torch.expm1(-(states/BACKGROUND_START).square())
 
     def places(self, level, opening):
         """Level of every atom from each of its energies, (..., atoms, energies)."""
