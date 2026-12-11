@@ -100,9 +100,12 @@ def main():
             return
         job = root / f'job_{len(jobs):03d}'
         job.mkdir()
-        restart = bool(done) and (done[-1] / 'WAVECAR').is_file()
+        # The WAVECAR of that job. A later job that stopped before its first MD step still holds the one it took.
+        waves = [later / 'WAVECAR' for later in jobs[jobs.index(done[-1]):]] if done else []
+        waves = [path for path in waves if path.is_file() and path.stat().st_size]
+        restart = bool(waves)
         if restart:
-            (done[-1] / 'WAVECAR').replace(job / 'WAVECAR')
+            waves[0].replace(job / 'WAVECAR')
         kpts = np.maximum(1, np.rint(np.linalg.norm(np.linalg.inv(atoms.cell.array).T, axis=1) / .025)).astype(int)
         kpts[2] = 1                                                     # dft_runs.py's k points for a slab
         steps = min(STEPS_PER_JOB, TOTAL_STEPS - state['step'])
@@ -254,9 +257,10 @@ def occupancies(constants, additions):
     global _step
     if C["repeat"]:
         # The first step of a job that continues from a CONTCAR repeats the last step of the job before, at its Q: it
-        # is recorded, so it only repeats that step's move of Q.
+        # is recorded, so it only repeats that step's move of Q. A state of the script of 8 December has no dq: its Q
+        # is the one after that move.
         C["repeat"] = False
-        additions.NELECT -= C["dq"]
+        additions.NELECT -= C.get("dq", 0.)
         return
     mu, charge, vacuum = float(constants.EFERMI), _last["charge"], _last["vacuum"]
     if not np.isfinite(vacuum):
