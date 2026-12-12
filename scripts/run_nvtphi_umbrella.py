@@ -53,11 +53,11 @@ MAX_TEMPERATURE_K, MAX_FORCE_EV_A = 1000.0, 100.0
 # An unstable run goes back REWIND_STEPS (1 ps) in its trajectory and continues from there with new random forces,
 # at most REWINDS times; run.log names every rewind. 0 stops the run instead.
 REWINDS, REWIND_STEPS = 3, 2000
-# True: the charge of the cell acts on the band states of an atom within 1.5 eV of its neutral level only (the
-# states of the electrode, the state a proton in the water gives its electron from). The band states further
-# away, the valence and conduction bands of an insulating atom (the water), keep their electrons of the neutral
-# cell, so the liquid insulates at every voltage. The neutral cell is the model as trained. False runs the model
-# as trained.
+# True: the charge of the cell acts on the band states of an atom within 0.8 eV of its neutral level only (the
+# states of the electrode); the range ends as a smooth step 0.2 eV wide. The band states further away, the
+# valence and conduction bands of an insulating atom (the water), keep their electrons of the neutral cell, so
+# the liquid insulates at every voltage. The neutral cell is the model as trained. False runs the model as
+# trained.
 INSULATING_ATOM_CHARGE_CONSTRAINT = True
 # -------------------------------------------------------------------------- #
 PHYSICAL = ('TARGET_U_SHE DIPOLE_CORRECTION_FRACTION COUNTER_CHARGE_FRACTION COUNTER_CHARGE_WIDTH CAPACITANCE '
@@ -426,7 +426,7 @@ def simulate(source, index, replica, model_file, model_sha, directory):
             try:
                 dyn.run(stage['steps']-done)
             except ValueError as error:
-                if 'slab' not in str(error):
+                if 'within half a cell' not in str(error):
                     raise
                 raise Unstable(f'step {dyn.nsteps}: an atom crossed the vacuum') from error
             stage_id, done = stage_id+1, 0

@@ -188,12 +188,9 @@ class PotentialResponse(ScaleShiftMACE):
 
         def bands(delta, reach=None):
             """Charge, density of states and energy of the band states of every atom at the level delta from its
-            neutral level; with reach, of the states within reach of the neutral level."""
-            reached = delta if reach is None else delta.clamp(-reach, reach)
-            dq, n = self.response.charge(coefficients, reached+origin, opening, empty, origin=origin,
-                                         splitting=splitting)
-            integral = self.response.energy(coefficients, reached+origin, origin, opening, empty, splitting)
-            return dq, n*(reached == delta), integral+dq*(delta-reached)
+            neutral level; with reach, of its states within reach of the neutral level."""
+            dq, n = self.response.charge(coefficients, delta+origin, opening, empty, origin, splitting, reach)
+            return dq, n, self.response.energy(coefficients, delta+origin, origin, opening, empty, splitting, reach)
 
         if rest is not None:
             # what the band states beyond the range hold in the neutral cell

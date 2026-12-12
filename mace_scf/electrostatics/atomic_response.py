@@ -21,9 +21,9 @@ ENERGY_RANGE = 10.
 RESOLUTION = 0.1
 # a Gaussian step is one or zero beyond REACH energy spacings, to 1e-17
 REACH = 6
-# insulating atom charge constraint: the band states of an atom further than this (eV) from its neutral level keep
-# their electrons of the neutral cell
-INSULATING_LEVEL_RANGE = 1.5
+# insulating atom charge constraint: the band states of an atom further than the range (eV) from its neutral level keep
+# their electrons of the neutral cell; a state leaves the range as a Gaussian step of the width (eV)
+INSULATING_LEVEL_RANGE, INSULATING_LEVEL_WIDTH = 0.8, 0.2
 
 
 def positive(x):
@@ -195,16 +195,20 @@ class AtomicResponse(nn.Module):
         half = .5*splitting[..., None]
         return .5*torch.cat((band, band), -1), torch.cat((place-half, place+half), -1)
 
-    def charge(self, coefficients, level, opening, background, origin=None, splitting=None):
-        """Charge of every atom, its states from origin to level, and its density of states at level."""
+    def charge(self, coefficients, level, opening, background, origin=None, splitting=None, reach=None):
+        """Charge of every atom, its states from origin to level, and its density of states at level. With reach, of
+        its states within reach (eV) of origin only; a state leaves this range as a Gaussian step
+        INSULATING_LEVEL_WIDTH wide."""
         w = self.dos_width
         origin = torch.zeros_like(level) if origin is None else origin
         if splitting is not None:
             half = .5*splitting
-            up = self.charge(coefficients, level-half, opening, background, origin-half)
-            down = self.charge(coefficients, level+half, opening, background, origin+half)
+            up = self.charge(coefficients, level-half, opening, background, origin-half, reach=reach)
+            down = self.charge(coefficients, level+half, opening, background, origin+half, reach=reach)
             return .5*(up[0]+down[0]), .5*(up[1]+down[1])
         x, x0 = self.places(level, opening)/w, self.places(origin, opening)/w
+        if reach is not None:
+            coefficients = coefficients*gaussian_step((reach-w*x0.abs())/INSULATING_LEVEL_WIDTH)
         dq = (coefficients*(gaussian_step(x)-gaussian_step(x0))).sum(-1)*w+background*(level-origin)
         return dq, (coefficients*gaussian(x)).sum(-1)+background
 
@@ -213,14 +217,16 @@ class AtomicResponse(nn.Module):
         return .5*(self.charge(coefficients, level+.5*splitting, opening, background)[0]
                    - self.charge(coefficients, level-.5*splitting, opening, background)[0])
 
-    def energy(self, coefficients, level, origin, opening, background, splitting=None):
+    def energy(self, coefficients, level, origin, opening, background, splitting=None, reach=None):
         """Integral of the charge over the level, from origin to level."""
         if splitting is not None:
             half = .5*splitting
-            return .5*(self.energy(coefficients, level+half, origin+half, opening, background)
-                       + self.energy(coefficients, level-half, origin-half, opening, background))
+            return .5*(self.energy(coefficients, level+half, origin+half, opening, background, reach=reach)
+                       + self.energy(coefficients, level-half, origin-half, opening, background, reach=reach))
         w = self.dos_width
         x, x0, span = self.places(level, opening)/w, self.places(origin, opening)/w, level-origin
+        if reach is not None:
+            coefficients = coefficients*gaussian_step((reach-w*x0.abs())/INSULATING_LEVEL_WIDTH)
         return (coefficients*(w*(gaussian_ramp(x)-gaussian_ramp(x0))
                               - span[..., None]*gaussian_step(x0))).sum(-1)*w+.5*background*span.square()
 
