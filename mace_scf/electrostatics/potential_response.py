@@ -164,15 +164,14 @@ class PotentialResponse(ScaleShiftMACE):
                                  for feats, slices in zip(node_feats_list, self.feature_slices)])
         return node_energy, torch.cat(scalars, -1), torch.cat(vectors, -2)
 
-    def minimum(self, response, space, charge, rest=None):
+    def minimum(self, response, space, charge, reach=None):
         """Minimum of the energy of the responses at total charge charge, by damped Newton steps on its concave dual
         D(p, mu) = -p.Kp/2 - mu Q - sum_i A_i(b_i + v_i - (Kp)_i - mu). Returns the state, the energy of the response
         and the levels of the atoms.
 
-        With rest, the levels of the atoms in the neutral cell, the band states of an atom further than
-        INSULATING_LEVEL_RANGE from its neutral level keep their electrons of the neutral cell: the bands of an
-        insulating atom stay closed, the states at the neutral level of a metallic atom answer as trained
-        (insulating atom charge constraint).
+        With reach, the states of an atom further than reach (eV) from its neutral level keep the electrons of
+        the neutral atom: the deep bands of an insulating atom stay closed, the states near the neutral level of every
+        atom answer as trained (insulating atom charge constraint).
         """
         bias, dd_dE, coefficients, d0, amplitudes, band_offset, opening, splitting, background = response
         mask, size, count = space.present, space.size, space.num_moments
@@ -184,34 +183,14 @@ class PotentialResponse(ScaleShiftMACE):
         drive_q = drive_q*mask
         base = (bias+drive_q)*mask
         origin = self.response.origin(bias, band_offset)*mask
-        empty = torch.zeros_like(background)
-
-        def bands(delta, reach=None):
-            """Charge, density of states and energy of the band states of every atom at the level delta from its
-            neutral level; with reach, of its states within reach of the neutral level."""
-            dq, n = self.response.charge(coefficients, delta+origin, opening, empty, origin, splitting, reach)
-            return dq, n, self.response.energy(coefficients, delta+origin, origin, opening, empty, splitting, reach)
-
-        if rest is not None:
-            # what the band states beyond the range hold in the neutral cell
-            (all_dq, _, all_integral), (dq, _, integral) = bands(rest), bands(rest, INSULATING_LEVEL_RANGE)
-            kept = all_dq-dq
-            kept_integral = all_integral-integral-kept*rest
 
         def charges_at(delta):
             """Charge and density of states of every atom at the level delta from its neutral level."""
-            if rest is None:
-                return self.response.charge(coefficients, delta+origin, opening, background, origin=origin,
-                                            splitting=splitting)
-            dq, n, _ = bands(delta, INSULATING_LEVEL_RANGE)
-            return dq+kept+background*delta, n+background
+            return self.response.charge(coefficients, delta+origin, opening, background, origin, splitting, reach)
 
         def energy_at(delta):
             """Integral of the charge of every atom over its level, from its neutral level to delta."""
-            if rest is None:
-                return self.response.energy(coefficients, delta+origin, origin, opening, background, splitting)
-            return (bands(delta, INSULATING_LEVEL_RANGE)[2]+kept*delta+kept_integral
-                    + .5*background*delta.square())
+            return self.response.energy(coefficients, delta+origin, origin, opening, background, splitting, reach)
 
         def dual(p, mu, kp):
             delta = (base-kp-mu[:, None])*mask
@@ -273,12 +252,8 @@ class PotentialResponse(ScaleShiftMACE):
             space = FourierSpace(self, data, positions)
             response = self.response(*self.response.features(space.pack(scalars), space.pack(vectors)), space.attrs,
                                      space.present)
-            rest = None
-            if insulating_atom_charge_constraint and bool(((charge != 0) | (counter != 0)).any()):
-                # the levels of the atoms in the neutral cell, without charge on the cell or the sheet
-                neutral = FourierSpace(self, {**data, 'counter_charge': torch.zeros_like(counter)}, positions)
-                rest = self.minimum(response, neutral, torch.zeros_like(charge).to(space.volume))[2]
-            state, response_energy, level = self.minimum(response, space, charge.to(space.volume), rest)
+            reach = INSULATING_LEVEL_RANGE if insulating_atom_charge_constraint else None
+            state, response_energy, level = self.minimum(response, space, charge.to(space.volume), reach)
             electrostatic, observed = self.observe(space, state, positions, charge)
             energy = scatter_sum(node_energy, data['batch'], dim=0, dim_size=len(space.counts))
             energy = energy+electrostatic+response_energy
@@ -431,6 +406,17 @@ def fit_neutral_atoms(frames):
     logging.info(f'Neutral atoms of {elements} from {len(chosen)} proto potentials (residual {residual:.1e}), '
                  f'potential integrals {[round(integrals[z], 2) for z in elements]} eV A^3')
     return integrals, rows
+
+
+def dos_reach(dataset):
+    """How far from the Fermi level (eV) the density of states labels of the training frames reach, ENERGY_RANGE
+    without labels."""
+    reach = 0.
+    for data in dataset:
+        shape = getattr(data, 'dos_shape', None)
+        if shape is not None and int(shape.reshape(-1)[0]) > 0:
+            reach = max(reach, float(data.dos_energy.abs().max()))
+    return reach if reach > 0. else ENERGY_RANGE
 
 
 def band_edge_readings(dataset, width):

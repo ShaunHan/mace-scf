@@ -11,8 +11,8 @@ from mace import data
 from mace.tools import AtomicNumberTable, torch_geometric
 from mace.tools.scatter import scatter_sum
 
-from mace_scf.electrostatics.potential_response import (PotentialResponse, initialize_potential_response,
-                                                         reserve_solvers)
+from mace_scf.electrostatics.potential_response import (PotentialResponse, dos_reach,
+                                                         initialize_potential_response, reserve_solvers)
 from mace_scf.electrostatics.loss import WeightedLoss
 
 
@@ -35,6 +35,8 @@ def build_potential_response(args, model_config, train_loader, atomic_energies):
         mean, std = 0., 1.
     else:
         mean, std = mace.modules.scaling_classes[args.scaling](train_loader, atomic_energies)
+    energy_range = dos_reach(train_loader.dataset)
+    logging.info(f'The states of every atom reach {energy_range:.2f} eV to either side of its neutral level')
     model = PotentialResponse(
         **model_config,
         interaction_cls_first=mace.modules.interaction_classes[args.interaction_first],
@@ -44,6 +46,7 @@ def build_potential_response(args, model_config, train_loader, atomic_energies):
         max_l=args.atomic_multipoles_max_l,
         kspace_cutoff_factor=args.kspace_cutoff_factor,
         fermi_level_offset=args.fermi_level_offset,
+        energy_range=energy_range,
         # a magnetization density label makes the model spin-polarized
         spin_polarized=any('fourier_magnetization_density' in head.get('info_keys', {})
                            for head in args.heads.values()),

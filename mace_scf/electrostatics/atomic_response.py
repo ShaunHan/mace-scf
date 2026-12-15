@@ -15,15 +15,16 @@ BACKGROUND_START = 1.e-3
 BACKGROUND_SCALE = 1.e-3
 # density of states (e/V) of every atom at every energy at the start
 DOS_START = .1
-# the energies of the states of an atom reach ENERGY_RANGE (eV) to either side of its neutral level
+# the states of an atom reach as far to either side of its neutral level as the density of states labels of the
+# training frames reach from the Fermi level (dos_reach of potential_response), ENERGY_RANGE (eV) without labels
 ENERGY_RANGE = 10.
 # spacing and Gaussian width (eV) of the energies of the states
 RESOLUTION = 0.1
 # a Gaussian step is one or zero beyond REACH energy spacings, to 1e-17
 REACH = 6
-# insulating atom charge constraint: the band states of an atom further than the range (eV) from its neutral level keep
-# their electrons of the neutral cell; a state leaves the range as a Gaussian step of the width (eV)
-INSULATING_LEVEL_RANGE, INSULATING_LEVEL_WIDTH = 0.8, 0.2
+# insulating atom charge constraint: the states of an atom further than the range (eV) from its neutral level keep
+# the electrons of the neutral atom; a state leaves the range as a Gaussian step as wide as the states
+INSULATING_LEVEL_RANGE = 1.5
 
 
 def positive(x):
@@ -117,7 +118,7 @@ class AtomicResponse(nn.Module):
         self.d0_readout = nn.Linear(width, self.max_l*self.vector_width)
         self.dd_dE_readout = nn.Linear(width, self.max_l)
         half = int(round(energy_range/smearing_width))
-        centers = (torch.arange(-half, half)+.5)*(energy_range/half)
+        centers = (torch.arange(-half, half)+.5)*smearing_width
         self.dos_width = float(centers[1]-centers[0])
         self.register_buffer('dos_centers', centers)
         self.register_buffer('dos_sides', torch.sign(centers))
@@ -197,8 +198,8 @@ class AtomicResponse(nn.Module):
 
     def charge(self, coefficients, level, opening, background, origin=None, splitting=None, reach=None):
         """Charge of every atom, its states from origin to level, and its density of states at level. With reach, of
-        its states within reach (eV) of origin only; a state leaves this range as a Gaussian step
-        INSULATING_LEVEL_WIDTH wide."""
+        its states within reach (eV) of origin only; a state leaves this range as a Gaussian step as wide as the
+        states."""
         w = self.dos_width
         origin = torch.zeros_like(level) if origin is None else origin
         if splitting is not None:
@@ -208,7 +209,7 @@ class AtomicResponse(nn.Module):
             return .5*(up[0]+down[0]), .5*(up[1]+down[1])
         x, x0 = self.places(level, opening)/w, self.places(origin, opening)/w
         if reach is not None:
-            coefficients = coefficients*gaussian_step((reach-w*x0.abs())/INSULATING_LEVEL_WIDTH)
+            coefficients = coefficients*gaussian_step(reach/w-x0.abs())
         dq = (coefficients*(gaussian_step(x)-gaussian_step(x0))).sum(-1)*w+background*(level-origin)
         return dq, (coefficients*gaussian(x)).sum(-1)+background
 
@@ -226,7 +227,7 @@ class AtomicResponse(nn.Module):
         w = self.dos_width
         x, x0, span = self.places(level, opening)/w, self.places(origin, opening)/w, level-origin
         if reach is not None:
-            coefficients = coefficients*gaussian_step((reach-w*x0.abs())/INSULATING_LEVEL_WIDTH)
+            coefficients = coefficients*gaussian_step(reach/w-x0.abs())
         return (coefficients*(w*(gaussian_ramp(x)-gaussian_ramp(x0))
                               - span[..., None]*gaussian_step(x0))).sum(-1)*w+.5*background*span.square()
 

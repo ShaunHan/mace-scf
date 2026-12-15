@@ -10,6 +10,9 @@ from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 for _name in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
     os.environ[_name] = '1'
+# The workers share one GPU, and PyTorch keeps every block a worker once used. Growable segments hold that to the
+# memory the worker uses, without fragments, and each worker hands back what it holds unused at every trajectory frame.
+os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
 import numpy as np
 from ase import units
 from ase.constraints import FixAtoms, FixConstraint, Hookean
@@ -53,11 +56,10 @@ MAX_TEMPERATURE_K, MAX_FORCE_EV_A = 1000.0, 100.0
 # An unstable run goes back REWIND_STEPS (1 ps) in its trajectory and continues from there with new random forces,
 # at most REWINDS times; run.log names every rewind. 0 stops the run instead.
 REWINDS, REWIND_STEPS = 3, 2000
-# True: the charge of the cell acts on the band states of an atom within 0.8 eV of its neutral level only (the
-# states of the electrode); the range ends as a smooth step 0.2 eV wide. The band states further away, the
-# valence and conduction bands of an insulating atom (the water), keep their electrons of the neutral cell, so
-# the liquid insulates at every voltage. The neutral cell is the model as trained. False runs the model as
-# trained.
+# True: only the states of an atom within 1.5 eV of its neutral level (INSULATING_LEVEL_RANGE of mace_scf)
+# change their electrons: those of the electrode, the surface O and the ions. The states further away, the valence
+# and conduction bands of the water, keep the electrons of the neutral atom at every voltage. False runs the model
+# as trained.
 INSULATING_ATOM_CHARGE_CONSTRAINT = True
 # -------------------------------------------------------------------------- #
 PHYSICAL = ('TARGET_U_SHE DIPOLE_CORRECTION_FRACTION COUNTER_CHARGE_FRACTION COUNTER_CHARGE_WIDTH CAPACITANCE '
@@ -298,6 +300,7 @@ def rewind(directory):
 
 
 def simulate(source, index, replica, model_file, model_sha, directory):
+    import torch
     from mace_scf.md import NVTPhiLangevin
     atoms, fixed, mobile, wall, pair, kind = prepare(source, index)
     stages = make_stages(atoms.get_distance(*pair, mic=True))
@@ -413,6 +416,7 @@ def simulate(source, index, replica, model_file, model_sha, directory):
             frame.info['restart'] = dict(step=dyn.nsteps, stage=stage_id, done=dyn.nsteps-start, rewinds=rewinds,
                                          rng=rng.bit_generator.state, potentiostat=dyn.potentiostat_state())
             trajectory.write(frame, energy=energy, forces=forces)
+            torch.cuda.empty_cache()
 
         if state is None:
             record()

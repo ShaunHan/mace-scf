@@ -26,6 +26,9 @@ from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 for _name in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
     os.environ[_name] = '1'
+# The workers share one GPU, and PyTorch keeps every block a worker once used. Growable segments hold that to the
+# memory the worker uses, without fragments, and each worker hands back what it holds unused at every trajectory frame.
+os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
 import numpy as np
 from ase import units
 from ase.constraints import FixCom, Hookean
@@ -42,8 +45,9 @@ N_RUNS = 20
 MAX_WORKERS = N_RUNS                               # Workers share one visible GPU.
 DEVICE, DTYPE, ENABLE_CUEQ = 'cuda', 'float64', True
 TEMPERATURE_K, TIMESTEP_FS, FRICTION_PER_FS = 300.0, 0.5, 0.01
-# 150 ps = 3e5 steps, about 35 h at 8500 steps/h. The water needs about 25 ps from an equilibrated frame (50 ps from
-# a built one). <U>_0 fluctuates by 0.9 V with a memory of 0.9 ps: N_RUNS x PRODUCTION_PS = 2.5 ns gives 0.02 V.
+# 150 ps = 3e5 steps, 71 h for 20 runs on one H100 (4,200 steps/h each). The water needs about 25 ps from an
+# equilibrated frame (50 ps from a built one). <U>_0 fluctuates by 0.9 V with a memory of 0.9 ps: N_RUNS x
+# PRODUCTION_PS = 2.5 ns gives 0.02 V.
 EQUILIBRATION_PS, PRODUCTION_PS = 25.0, 125.0
 SAMPLE_INTERVAL, TRAJECTORY_INTERVAL, SEED = 20, 1000, 7777
 WALL_GAP, WALL_K = 6.0, 10.0                       # A, eV/A^2: a wall above the water; no molecule leaves it.
@@ -85,6 +89,7 @@ def calculator():
 
 
 def simulate(k, directory):
+    import torch
     from ase.md.langevin import Langevin
     from ase.md.velocitydistribution import MaxwellBoltzmannDistribution, Stationary
     traj_path, csv_path = directory/'md.traj', directory/'md.csv'
@@ -143,6 +148,7 @@ def simulate(k, directory):
                 atoms.constraints = []          # frames without the wall and FixCom
                 trajectory.write(atoms)
                 atoms.constraints = held
+                torch.cuda.empty_cache()
 
         atoms.get_forces(md=True)
         dyn.attach(record, interval=SAMPLE_INTERVAL)
