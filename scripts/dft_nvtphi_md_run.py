@@ -17,6 +17,11 @@ of dft_runs.py for training labels. A VASP job runs STEPS_PER_JOB steps in job_<
 CONTCAR holds the last step done, so the next job first repeats it; that step is recorded once. VASP writes the WAVECAR
 when it ends a job. A job stopped during its MD (wall time) keeps the WAVECAR it started from, many steps older than its
 CONTCAR, and the SCF diverges from it: the next job then starts its electrons from atoms, as the first job.
+
+A job is not continued if VASP did not converge the electrons of one of its MD steps or stopped it with an error (both
+are in its OUTCAR): such a job leaves a CONTCAR and a potentiostat.json of steps with wrong forces. The run then goes
+on from the last job before it, and md.csv and md.xyz lose the steps after that job. The script names every job it
+does not continue. If this happens to a job of its own, the script stops and does not repeat the job by itself.
 """
 import json
 import sys
@@ -86,6 +91,41 @@ def ended(job):
         return b'General timing and accounting' in stream.read()
 
 
+def sound(job):
+    """VASP converged the electrons of every MD step of the job and did not stop it with an error: its OUTCAR holds
+    neither message. A job stopped by the wall time is sound."""
+    marks, last = (b'EDIFF was not reached', b'I REFUSE TO CONTINUE'), b''
+    with open(job / 'OUTCAR', 'rb') as stream:
+        while block := stream.read(1 << 26):
+            if any(mark in last[-32:] + block for mark in marks):
+                return False
+            last = block
+    return True
+
+
+def keep_steps(root, steps):
+    """md.csv and md.xyz keep the MD steps before `steps`: later rows and frames are of jobs that are not continued."""
+    table, frames = root / 'md.csv', root / 'md.xyz'
+    if table.is_file():
+        lines = table.read_text().splitlines(keepends=True)
+        kept = lines[:1] + [line for line in lines[1:] if line.endswith('\n') and int(line.split(',')[0]) < steps]
+        if len(kept) < len(lines):
+            (root / 'md.csv.tmp').write_text(''.join(kept))
+            (root / 'md.csv.tmp').replace(table)
+    if frames.is_file():
+        lines = frames.read_text().splitlines(keepends=True)
+        kept, first = [], 0
+        while first < len(lines):
+            last = first + int(lines[first]) + 2
+            if (last <= len(lines) and lines[last - 1].endswith('\n')
+                    and int(lines[first + 1].split('md_step=')[1].split()[0]) < steps):
+                kept += lines[first:last]
+            first = last
+        if len(kept) < len(lines):
+            (root / 'md.xyz.tmp').write_text(''.join(kept))
+            (root / 'md.xyz.tmp').replace(frames)
+
+
 def main():
     root = Path(OUTPUT)
     root.mkdir(exist_ok=True)
@@ -94,11 +134,15 @@ def main():
     while True:
         jobs = sorted(root.glob('job_*'))
         done = [job for job in jobs if (job / 'potentiostat.json').is_file()]    # jobs that finished an MD step
+        while done and not sound(done[-1]):
+            print(f'{done.pop()} is not continued: VASP did not converge the electrons of one of its MD steps or '
+                  f'stopped it with an error', flush=True)
         if done:
             state = json.loads((done[-1] / 'potentiostat.json').read_text())
             atoms = read(done[-1] / 'CONTCAR')
             if not atoms.has('momenta'):
                 raise RuntimeError('This ASE does not read the velocities of CONTCAR')
+            keep_steps(root, state['step'])
         else:
             state = dict(step=0, charge=charge, mean_offset=0. if SHE_OFFSET is None else float(SHE_OFFSET),
                          averaged=0, aligned=SHE_OFFSET is not None)
@@ -141,6 +185,9 @@ def main():
         atoms.get_potential_energy()
         if not (job / 'potentiostat.json').is_file():
             raise RuntimeError(f'{job}: VASP ran no MD step through the occupancies plug-in')
+        if not sound(job):
+            raise RuntimeError(f'{job}: VASP did not converge the electrons of one of its MD steps. The job is not '
+                               f'continued: a new start of this script goes on from the job before it')
 
 
 # The counter charge plug-in of scripts/dft_runs.py for MD (positions and NELECT change every step), with P2's wall
