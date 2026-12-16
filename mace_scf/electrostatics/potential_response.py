@@ -236,7 +236,8 @@ class PotentialResponse(ScaleShiftMACE):
         return state, energy, level
 
     def forward(self, data, training=False, compute_force=True, compute_virials=False, compute_stress=False,
-                band_edges=False, dos=False, insulating_atom_charge_constraint=False, **kwargs):
+                band_edges=False, dos=False, insulating_atom_charge_constraint=False,
+                insulating_level_range=INSULATING_LEVEL_RANGE, **kwargs):
         if compute_virials or compute_stress:
             raise NotImplementedError('PotentialResponse computes no stress')
         if data['positions'].is_cuda and torch.backends.cuda.preferred_linalg_library().name != 'Cusolver':
@@ -252,7 +253,7 @@ class PotentialResponse(ScaleShiftMACE):
             space = FourierSpace(self, data, positions)
             response = self.response(*self.response.features(space.pack(scalars), space.pack(vectors)), space.attrs,
                                      space.present)
-            reach = INSULATING_LEVEL_RANGE if insulating_atom_charge_constraint else None
+            reach = insulating_level_range if insulating_atom_charge_constraint else None
             state, response_energy, level = self.minimum(response, space, charge.to(space.volume), reach)
             electrostatic, observed = self.observe(space, state, positions, charge)
             energy = scatter_sum(node_energy, data['batch'], dim=0, dim_size=len(space.counts))

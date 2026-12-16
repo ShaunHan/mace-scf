@@ -56,16 +56,18 @@ MAX_TEMPERATURE_K, MAX_FORCE_EV_A = 1000.0, 100.0
 # An unstable run goes back REWIND_STEPS (1 ps) in its trajectory and continues from there with new random forces,
 # at most REWINDS times; run.log names every rewind. 0 stops the run instead.
 REWINDS, REWIND_STEPS = 3, 2000
-# True: only the states of an atom within 1.5 eV of its neutral level (INSULATING_LEVEL_RANGE of mace_scf)
-# change their electrons: those of the electrode, the surface O and the ions. The states further away, the valence
-# and conduction bands of the water, keep the electrons of the neutral atom at every voltage. False runs the model
-# as trained.
+# True: only the states of an atom within INSULATING_LEVEL_RANGE (eV) of its neutral level change their electrons:
+# those of the electrode, the surface O and the ions. The states further away, the valence and conduction bands of
+# the water, keep the electrons of the neutral atom at every voltage. False runs the model as trained.
 INSULATING_ATOM_CHARGE_CONSTRAINT = True
+# 1.5 eV: the middle of the ranges that keep the chemistry and remove the dielectric breakdown (1.3 to 1.7 eV at
+# IrO2(110)). Every run of one study needs the same range.
+INSULATING_LEVEL_RANGE = 1.5
 # -------------------------------------------------------------------------- #
 PHYSICAL = ('TARGET_U_SHE DIPOLE_CORRECTION_FRACTION COUNTER_CHARGE_FRACTION COUNTER_CHARGE_WIDTH CAPACITANCE '
             'TAUPHI_FS FIXED_DEPTH WALL_GAP WALL_K O2_BOND PAIR_CUTOFF R_MIN R_MAX WINDOW_SPACING UMBRELLA_K '
             'RELAX_STEPS ALIGN_STEPS SHE_OFFSET APPROACH_STEPS EQUIL_STEPS SAMPLE_STEPS TEMPERATURE_K TIMESTEP_FS '
-            'FRICTION_PER_FS LOGINTERVAL SEED INSULATING_ATOM_CHARGE_CONSTRAINT').split()
+            'FRICTION_PER_FS LOGINTERVAL SEED INSULATING_ATOM_CHARGE_CONSTRAINT INSULATING_LEVEL_RANGE').split()
 
 
 class Unstable(RuntimeError):
@@ -252,7 +254,8 @@ def make_calculator(model_file):
     torch.set_num_threads(1)
     return MACEVoltCalculator(model_path=model_file, device=DEVICE, default_dtype='float64', constant_potential=True,
                               enable_cueq=ENABLE_CUEQ,
-                              insulating_atom_charge_constraint=INSULATING_ATOM_CHARGE_CONSTRAINT)
+                              insulating_atom_charge_constraint=INSULATING_ATOM_CHARGE_CONSTRAINT,
+                              insulating_level_range=INSULATING_LEVEL_RANGE)
 
 
 def charge_check(atoms, dq=2.e-3):

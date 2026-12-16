@@ -66,11 +66,13 @@ MAX_TEMPERATURE_K, MAX_FORCE_EV_A = 1000.0, 100.0
 # An unstable run goes back REWIND_STEPS (1 ps) in its trajectory and continues from there with new random forces,
 # at most REWINDS times; run.log names every rewind. 0 stops the run instead.
 REWINDS, REWIND_STEPS = 3, 2000
-# True: only the states of an atom within 1.5 eV of its neutral level (INSULATING_LEVEL_RANGE of mace_scf)
-# change their electrons: those of the electrode, the surface O and the ions. The states further away, the valence
-# and conduction bands of the water, keep the electrons of the neutral atom at every voltage. False runs the model
-# as trained.
+# True: only the states of an atom within INSULATING_LEVEL_RANGE (eV) of its neutral level change their electrons:
+# those of the electrode, the surface O and the ions. The states further away, the valence and conduction bands of
+# the water, keep the electrons of the neutral atom at every voltage. False runs the model as trained.
 INSULATING_ATOM_CHARGE_CONSTRAINT = True
+# 1.5 eV: the middle of the ranges that keep the chemistry and remove the dielectric breakdown (1.3 to 1.7 eV at
+# IrO2(110)). Every run of one study needs the same range.
+INSULATING_LEVEL_RANGE = 1.5
 SHE_ABSOLUTE_V = 4.44                           # absolute SHE potential (Trasatti, IUPAC)
 # -------------------------------------------------------------------------- #
 COLUMNS = ['step', 'time_ps', 'charge_e', 'temperature_K', 'energy_eV', 'work_function_eV', 'fermi_level_eV',
@@ -109,7 +111,8 @@ def calculator():
     torch.set_num_threads(1)
     return MACEVoltCalculator(model_path=MODEL_FILE, device=DEVICE, default_dtype=DTYPE, constant_potential=True,
                               enable_cueq=ENABLE_CUEQ,
-                              insulating_atom_charge_constraint=INSULATING_ATOM_CHARGE_CONSTRAINT)
+                              insulating_atom_charge_constraint=INSULATING_ATOM_CHARGE_CONSTRAINT,
+                              insulating_level_range=INSULATING_LEVEL_RANGE)
 
 
 def charge_check(atoms, step, dq=2.e-3):

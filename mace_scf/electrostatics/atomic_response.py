@@ -23,7 +23,9 @@ RESOLUTION = 0.1
 # a Gaussian step is one or zero beyond REACH energy spacings, to 1e-17
 REACH = 6
 # insulating atom charge constraint: the states of an atom further than the range (eV) from its neutral level keep
-# the electrons of the neutral atom; a state leaves the range as a Gaussian step as wide as the states
+# the electrons of the neutral atom; a state leaves the range as a Gaussian step as wide as the states. The default
+# range, set per run by insulating_level_range, is the middle of the ranges that keep the chemistry and remove the
+# dielectric breakdown of the water (1.3 to 1.7 eV at IrO2(110))
 INSULATING_LEVEL_RANGE = 1.5
 
 

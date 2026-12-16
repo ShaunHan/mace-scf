@@ -5,6 +5,7 @@ from ase.calculators.calculator import Calculator, all_changes
 from mace.tools import AtomicNumberTable, torch_geometric, torch_tools
 
 import mace_scf.data
+from mace_scf.electrostatics.atomic_response import INSULATING_LEVEL_RANGE
 
 SHE_ABSOLUTE_V = 4.44  # Trasatti's absolute SHE potential at 298.15 K, IUPAC
 
@@ -14,8 +15,8 @@ class MACEVoltCalculator(Calculator):
 
     A slab gives the dipole correction plane and the counter charge sheet as fractions along its non-periodic axis.
     With constant_potential the counter charge acts through electrostatics only, and with
-    insulating_atom_charge_constraint the states of every atom further than INSULATING_LEVEL_RANGE from its neutral
-    level keep the electrons of the neutral atom.
+    insulating_atom_charge_constraint the states of every atom further than insulating_level_range (eV, by default
+    INSULATING_LEVEL_RANGE of atomic_response) from its neutral level keep the electrons of the neutral atom.
     """
 
     implemented_properties = ['energy', 'free_energy', 'forces', 'dipole', 'charges', 'fermi_level',
@@ -24,8 +25,8 @@ class MACEVoltCalculator(Calculator):
                               'band_gap', 'magmom', 'magmoms']
 
     def __init__(self, model_path, device='cuda', default_dtype='float64', constant_potential=False,
-                 enable_cueq=False, band_edges=False, insulating_atom_charge_constraint=False, info_keys=None,
-                 **kwargs):
+                 enable_cueq=False, band_edges=False, insulating_atom_charge_constraint=False,
+                 insulating_level_range=INSULATING_LEVEL_RANGE, info_keys=None, **kwargs):
         Calculator.__init__(self, **kwargs)
         torch_tools.set_default_dtype(default_dtype)
         self.device = torch_tools.init_device(device)
@@ -38,6 +39,9 @@ class MACEVoltCalculator(Calculator):
         self.constant_potential = constant_potential
         self.band_edges = bool(band_edges)
         self.insulating_atom_charge_constraint = bool(insulating_atom_charge_constraint)
+        self.insulating_level_range = float(insulating_level_range)
+        if not self.insulating_level_range > 0.:
+            raise ValueError('insulating_level_range must be a positive energy (eV)')
         self.z_table = AtomicNumberTable([int(z) for z in self.model.atomic_numbers])
         names = ('total_charge', 'counter_charge', 'counter_charge_width', 'counter_charge_fraction',
                  'dipole_correction_fraction', 'external_field')
@@ -71,7 +75,8 @@ class MACEVoltCalculator(Calculator):
         data = mace_scf.data.ExtAtomicData.from_config(config, z_table=self.z_table, cutoff=float(self.model.r_max))
         batch = torch_geometric.batch.Batch.from_data_list([data]).to(self.device)
         output = self.model(batch.to_dict(), compute_force=True, band_edges=self.band_edges,
-                            insulating_atom_charge_constraint=self.insulating_atom_charge_constraint)
+                            insulating_atom_charge_constraint=self.insulating_atom_charge_constraint,
+                            insulating_level_range=self.insulating_level_range)
         output = {key: value.detach() if isinstance(value, torch.Tensor) else value for key, value in output.items()}
         fermi_level, vacuum_potential = float(output['fermi_level'][0]), float(output['vacuum_potential'][0])
         work_function, cell_voltage = vacuum_potential-fermi_level, float(output['cell_voltage'][0])
