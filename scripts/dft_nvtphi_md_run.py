@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Constant potential DFT-MD of Pt(111) in water with VASP: run RUN_INDEX of run_nvtphi_md.py (P2), with VASP in place
-of MACE-VOLT. Start and continue with: python dft_md_run.py RUN_INDEX
+of MACE-VOLT. Start and continue with: python dft_nvtphi_md_run.py RUN_INDEX
 
 VASP runs the MD (Langevin, MDALGO = 3) and its Python plug-in holds the potential, as in the thermopotentiostat
 examples of github.com/eisenforschung/VASP-Python. The plug-in is the counter charge sheet and slab correction of
@@ -14,7 +14,9 @@ then fixed (SHE_OFFSET = None).
 Every step adds a row to dft_md_<RUN_INDEX>/md.csv, and every TRAJECTORY_INTERVAL steps a frame to md.xyz, the INPUT
 of dft_runs.py for training labels. A VASP job runs STEPS_PER_JOB steps in job_<k>; the next continues from its CONTCAR
 (positions and velocities), WAVECAR and potentiostat.json (steps done, Q and its move in the last step, <Delta>). The
-CONTCAR holds the last step done, so the next job first repeats it; that step is recorded once.
+CONTCAR holds the last step done, so the next job first repeats it; that step is recorded once. VASP writes the WAVECAR
+when it ends a job. A job stopped during its MD (wall time) keeps the WAVECAR it started from, many steps older than its
+CONTCAR, and the SCF diverges from it: the next job then starts its electrons from atoms, as the first job.
 """
 import json
 import sys
@@ -26,7 +28,7 @@ from ase.io import read
 from ase.md.velocitydistribution import MaxwellBoltzmannDistribution, Stationary
 
 # ------------------------------ user settings ------------------------------ #
-DIR_NAME = '/gpfs/projects/qm_inorganics/electrocatalysis/IrO2_110/dft_md'
+DIR_NAME = '/gpfs/projects/qm_inorganics/electrocatalysis/Pt_111/dft_nvtphi_md'
 RUN_INDEX = int(sys.argv[1])                    # the P2 run: its start frame and U*
 ATOMS_FILE = f'{DIR_NAME}/PtOH_111_mdstart_0_19.xyz'            # P2's start frames
 OUTPUT = f'{DIR_NAME}/dft_md_{RUN_INDEX}'
@@ -77,6 +79,13 @@ def start():
     return atoms, geometry, charge
 
 
+def ended(job):
+    """VASP ended the job: the timing at the end of its OUTCAR."""
+    with open(job / 'OUTCAR', 'rb') as stream:
+        stream.seek(max(0, stream.seek(0, 2) - 100000))
+        return b'General timing and accounting' in stream.read()
+
+
 def main():
     root = Path(OUTPUT)
     root.mkdir(exist_ok=True)
@@ -100,8 +109,8 @@ def main():
             return
         job = root / f'job_{len(jobs):03d}'
         job.mkdir()
-        # The WAVECAR of that job. A later job that stopped before its first MD step still holds the one it took.
-        waves = [later / 'WAVECAR' for later in jobs[jobs.index(done[-1]):]] if done else []
+        # The WAVECAR of that job, if VASP ended it. A later job that stopped before its first MD step still holds it.
+        waves = [later / 'WAVECAR' for later in jobs[jobs.index(done[-1]):]] if done and ended(done[-1]) else []
         waves = [path for path in waves if path.is_file() and path.stat().st_size]
         restart = bool(waves)
         if restart:

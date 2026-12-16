@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Fixed charge DFT-MD of Pt(111) in water with VASP: the neutral cell, whose mean potential is the potential of zero
-charge, from the start frame and velocities of run RUN_INDEX of dft_md_run.py. Start and continue with:
+charge, from the start frame and velocities of run RUN_INDEX of dft_nvtphi_md_run.py. Start and continue with:
 python dft_nvt_md_run.py RUN_INDEX
 
-VASP runs the Langevin MD (MDALGO = 3) of dft_md_run.py without a plug-in: the cell stays neutral, and its dipole
-correction and vacuum potential (LVACPOTAV) are those of a neutral slab in scripts/dft_runs.py. A VASP job runs
+VASP runs the Langevin MD (MDALGO = 3) of dft_nvtphi_md_run.py without a plug-in: the cell stays neutral, and its
+dipole correction and vacuum potential (LVACPOTAV) are those of a neutral slab in scripts/dft_runs.py. A VASP job runs
 STEPS_PER_JOB steps in job_<k>; the next continues from the CONTCAR (positions and velocities) and WAVECAR of the last
 job that finished a step. The CONTCAR holds the last step done, so the next job first repeats it; that step is recorded
-once. Before every job, md.csv (a row per step: the Fermi level and vacuum potential of the OUTCAR, the work function
-and U vs SHE) and md.xyz (a frame every TRAJECTORY_INTERVAL steps, the INPUT of dft_runs.py) are written again from
-the OUTCARs of all jobs.
+once. VASP writes the WAVECAR when it ends a job. A job stopped during its MD (wall time) keeps the WAVECAR it started
+from, many steps older than its CONTCAR, and the SCF diverges from it: the next job then starts its electrons from
+atoms, as the first job. Before every job, md.csv (a row per step: the Fermi level and vacuum potential of the OUTCAR,
+the work function and U vs SHE) and md.xyz (a frame every TRAJECTORY_INTERVAL steps, the INPUT of dft_runs.py) are
+written again from the OUTCARs of all jobs.
 """
 import re
 import sys
@@ -22,7 +24,7 @@ from ase.md.velocitydistribution import MaxwellBoltzmannDistribution, Stationary
 
 # ------------------------------ user settings ------------------------------ #
 DIR_NAME = '/gpfs/projects/qm_inorganics/electrocatalysis/IrO2_110/dft_md'
-RUN_INDEX = int(sys.argv[1])                    # the start frame and velocities of run RUN_INDEX of dft_md_run.py
+RUN_INDEX = int(sys.argv[1])                    # start frame and velocities of this run of dft_nvtphi_md_run.py
 ATOMS_FILE = f'{DIR_NAME}/PtOH_111_mdstart_0_19.xyz'            # P2's start frames
 OUTPUT = f'{DIR_NAME}/dft_nvt_md_{RUN_INDEX}'
 TEMPERATURE_K, TIMESTEP_FS, FRICTION_PER_FS = 300.0, 0.5, 0.01      # as P2
@@ -32,7 +34,7 @@ TRAJECTORY_INTERVAL = 20                        # steps between the frames of md
 COMMAND = 'mpirun vasp_std'
 SHE_ABSOLUTE_V = 4.44                           # absolute SHE potential (Trasatti, IUPAC)
 # -------------------------------------------------------------------------- #
-# The INCAR of dft_md_run.py, with the dipole correction and vacuum potential of a neutral slab in scripts/dft_runs.py.
+# The INCAR of dft_nvtphi_md_run.py, with the dipole correction and vacuum potential of a neutral slab in dft_runs.py.
 INCAR = dict(xc='rpbe', encut=550, algo='fast', ibrion=0, isif=2, ncore=16, ediff=1e-6, kpar=10, isym=0, amix=0.1, bmix=0.5,
              amin=0.01, lmaxmix=4, maxmix=40, lreal='auto', ismear=-1, sigma=0.1, ivdw=11, prec='normal', ispin=1, nelm=300,
              nelmin=4, lwave=True, lasph=True, lcharg=False, lvtot=False, lvhar=True, ldipol=True, idipol=3,
@@ -58,6 +60,13 @@ def start():
     atoms.positions -= origin * atoms.cell[2]
     atoms.positions -= np.floor(atoms.get_scaled_positions(wrap=False)[:, 2] + .5)[:, None] * atoms.cell[2]
     return atoms
+
+
+def ended(job):
+    """VASP ended the job: the timing at the end of its OUTCAR."""
+    with open(job / 'OUTCAR', 'rb') as stream:
+        stream.seek(max(0, stream.seek(0, 2) - 100000))
+        return b'General timing and accounting' in stream.read()
 
 
 def md_steps(job, natoms):
@@ -133,8 +142,8 @@ def main():
                 raise RuntimeError('This ASE does not read the velocities of CONTCAR')
         job = root / f'job_{len(jobs):03d}'
         job.mkdir()
-        # The WAVECAR of that job. A later job that stopped before its first MD step still holds the one it took.
-        waves = [later / 'WAVECAR' for later in jobs[jobs.index(done[-1]):]] if done else []
+        # The WAVECAR of that job, if VASP ended it. A later job that stopped before its first MD step still holds it.
+        waves = [later / 'WAVECAR' for later in jobs[jobs.index(done[-1]):]] if done and ended(done[-1]) else []
         waves = [path for path in waves if path.is_file() and path.stat().st_size]
         restart = bool(waves)
         if restart:
