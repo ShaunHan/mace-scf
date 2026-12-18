@@ -33,13 +33,11 @@ def get_neighborhood(
             if cell[dim, dim] < 30.:
                 cell[dim, dim] = 30.
                 warnings.warn(f"Warning: min cell dimension for pbc=False is 30A")
-        # and otherwise, it should be 2.5* the ranges
-        if any((
-            cell[0,0] < ranges[0]*2.0,
-            cell[1,1] < ranges[1]*2.0,
-            cell[2,2] < ranges[2]*2.0,
-        )): # if overlap
-            cell = np.eye(3) * (np.max(ranges) * 2.0)
+        # and otherwise it holds twice the size of the charges, the cell of an exact Coulomb cut-off (FourierSpace):
+        # the atoms and the Gaussian tails of charges of width 1.5 A to exp(-9) of their peak
+        spread = 2.0 * np.linalg.norm(positions - positions.mean(0), axis=1).max() + 2.0 * 1.5 * np.sqrt(18.0)
+        if any(cell[dim, dim] < 2.0 * spread for dim in range(3)):
+            cell = np.eye(3) * np.ceil(2.0 * spread)
             # in this repo, the cell actually matters for non-periodic systems
             warnings.warn(f"Warning: cell was too small, setting to {cell[0,0]} cube")
 

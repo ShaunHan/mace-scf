@@ -251,12 +251,13 @@ def weighted_mean_squared_error_vacuum_potential(ref: Batch, pred: TensorDict) -
     return torch.mean(configs_weight * torch.square(ref["vacuum_potential"] - pred["vacuum_potential"]))
 
 
-def weighted_mean_squared_error_band_edges(ref: Batch, pred: TensorDict) -> torch.Tensor:
-    # band_edges: [n_graphs, 2], valence band maximum and conduction band minimum
-    if pred.get("band_edges") is None:
+def weighted_mean_squared_error_band_gap(ref: Batch, pred: TensorDict) -> torch.Tensor:
+    # band_gap_parts: [n_graphs, 2], the parts of the band gap below and above the Fermi level: the Fermi level
+    # of an insulator lies in the middle of its gap, so that each part is half the label
+    if pred.get("band_gap_parts") is None:
         return ref.weight.new_zeros(())
-    configs_weight = ref.weight * ref.band_edges_weight  # [n_graphs, ]
-    error = pred["band_edges"] - ref["band_edges"].reshape(-1, 2)
+    configs_weight = ref.weight * ref.band_gap_weight  # [n_graphs, ]
+    error = pred["band_gap_parts"] - 0.5 * ref["band_gap"].reshape(-1, 1)
     return torch.mean(configs_weight * error.square().sum(-1))
 
 
@@ -403,7 +404,7 @@ _LOSS_FUNCTIONS = {
     "final_terms_fixedpoint_scf_stability": final_terms_fixedpoint_scf_stability,
     "field_features": weighted_mean_squared_error_field_feats,
     "vacuum_potential": weighted_mean_squared_error_vacuum_potential,
-    "band_edges": weighted_mean_squared_error_band_edges,
+    "band_gap": weighted_mean_squared_error_band_gap,
     "dos": weighted_mean_squared_error_dos,
     "fourier_density": FourierDensityError,
     "fourier_potential": FourierPotentialError,

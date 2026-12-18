@@ -126,6 +126,9 @@ def check_pbc_consistent_with_electrostatic_method(
 def check_pbc_consistent_with_electrostatic_method_for_paths(args):
     if getattr(args, "override_pbc_checks", False):
         return
+    if getattr(args, "model", None) == "PotentialResponse":
+        # MACE-VOLT does not use electrostatic_pbc_method: its Fourier space treats bulk, slabs, wires and molecules
+        return
     method = getattr(args, "electrostatic_pbc_method", None)
     if method is None:
         return

@@ -8,6 +8,8 @@ from torch.nn import functional as F
 
 # Gaussian tails below exp(-TAIL) are dropped from the sums of the counter charge
 TAIL = 36.
+# the charges of an isolated system reach their Gaussian tails at exp(-ISOLATED_TAIL) of the peak from their atoms
+ISOLATED_TAIL = 9.
 # form factors of the neutral atoms, P_Z(k)/K on a uniform grid in k (1/A)
 FORM_FACTOR_SPACING, FORM_FACTOR_MAXIMUM = .01, 40.
 FORM_FACTOR_GRID = np.arange(0., FORM_FACTOR_MAXIMUM+.5*FORM_FACTOR_SPACING, FORM_FACTOR_SPACING)
@@ -78,17 +80,61 @@ def reciprocal_grid(cell, cutoff):
     return wave, k2, k2 <= float(cutoff)**2, shape, modes
 
 
+def isolated_coulomb(space, positions, pbc):
+    """Coulomb kernel of every mode with the interaction cut off at the radius R of the cell in its non-periodic
+    directions: 4 pi (1 - cos kR)/k^2 for a molecule or cluster (no periodic direction), the cylindrical cut-off of
+    Rozzi et al., Phys. Rev. B 73, 205119 (2006) for a wire (one). Exact while the charges lie within R of each other
+    and R from their images, a cell twice the size of the charges; a wire must be neutral."""
+    cell, volume, k2 = space.cell, space.volume, space.k2
+    rows = torch.arange(len(cell), device=cell.device)
+    along = pbc.long().argmax(-1)
+    axis = cell[rows, along]/torch.linalg.vector_norm(cell[rows, along], dim=-1, keepdim=True)
+    # the heights of the cell, of its cross section for a wire
+    heights = volume[:, None]/torch.linalg.vector_norm(torch.linalg.cross(cell.roll(-1, 1), cell.roll(-2, 1)), dim=-1)
+    across = cell-(cell@axis[..., None])*axis[:, None, :]
+    b, c = across[rows, (along+1) % 3], across[rows, (along+2) % 3]
+    lengths = torch.stack((torch.linalg.vector_norm(b, dim=-1), torch.linalg.vector_norm(c, dim=-1)), -1)
+    section = torch.linalg.vector_norm(torch.linalg.cross(b, c), dim=-1)/lengths.amax(-1)
+    radius = .5*torch.where(space.wire, section, heights.amin(-1))
+    # the spread of the charges: their atoms from the centre, across the axis of a wire, and the reach of their tails
+    atoms = space.pack(positions.detach())
+    centre = (atoms*space.present[..., None]).sum(1)/space.present.sum(-1, keepdim=True)
+    offset = atoms-centre[:, None]
+    offset = offset-torch.where(space.wire[:, None, None], (offset@axis[..., None])*axis[:, None, :], 0.)
+    spread = 2*(torch.linalg.vector_norm(offset, dim=-1)*space.present).amax(-1)+2*space.width*math.sqrt(2*ISOLATED_TAIL)
+    short = (space.isolated | space.wire) & (spread > radius)
+    if bool(short.any()):
+        i = int(torch.nonzero(short)[0])
+        raise ValueError(f'An isolated system needs a cell at least {2*float(spread[i]):.1f} A across its non-periodic '
+                         f'directions, twice the size of its charges, not {2*float(radius[i]):.1f} A: give it more vacuum')
+    r = radius[:, None]
+    k = k2.sqrt()
+    sphere = FIELD_CONSTANT*torch.where(k2 > 0, (1.-torch.cos(k*r))/k2.clamp_min(1.e-30), .5*r.square())
+    parallel = (space.wave*axis[:, None, :]).sum(-1).abs()*r
+    plane = space.modes[None].expand(len(cell), -1, -1).gather(
+        -1, along[:, None, None].expand(-1, k2.shape[1], 1)).squeeze(-1) == 0
+    perpendicular = torch.where(plane, k*r, (k2-(parallel/r).square()).clamp_min(0.).sqrt()*r)
+    j0, j1 = torch.special.bessel_j0(perpendicular), torch.special.bessel_j1(perpendicular)
+    safe = torch.where(plane, 1., parallel)
+    k0, k1 = torch.special.modified_bessel_k0(safe), torch.special.modified_bessel_k1(safe)
+    cylinder = FIELD_CONSTANT/k2.clamp_min(1.e-30)*torch.where(
+        plane, 1.-j0-perpendicular*torch.log(r)*j1, 1.+perpendicular*j1*k0-safe*j0*k1)
+    return torch.where(space.isolated[:, None], sphere, cylinder)
+
+
 class FourierSpace:
-    """Fourier space of a batch of bulk cells and slabs: its kernels, counter charge sheet and boundary terms, with
-    the atoms packed as (graphs, atoms)."""
+    """Fourier space of a batch of bulk cells, slabs, wires, molecules and clusters: its kernels, counter charge sheet
+    and boundary terms, with the atoms packed as (graphs, atoms)."""
 
     def __init__(self, model, data, positions):
         self.cell = data['cell'].reshape(-1, 3, 3)
         self.volume = torch.linalg.det(self.cell).abs()
         pbc = data['pbc'].reshape(-1, 3).bool()
-        if bool((pbc.sum(-1) < 2).any()):
-            raise NotImplementedError('MACE-VOLT supports periodic bulk and two-periodic slabs')
         self.slab = pbc.sum(-1) == 2
+        # no periodic direction (molecules and clusters) and one (wires): the Coulomb interaction cut off in the cell,
+        # with the potential of the vacuum as the zero of the potential (absolute)
+        self.isolated, self.wire = pbc.sum(-1) == 0, pbc.sum(-1) == 1
+        self.absolute = self.isolated | self.wire
         self.axes = (~pbc).long().argmax(-1)
         rows = torch.arange(len(self.cell), device=positions.device)
         normal = torch.linalg.cross(self.cell[rows, (self.axes+1) % 3], self.cell[rows, (self.axes+2) % 3])
@@ -104,8 +150,15 @@ class FourierSpace:
         self.present = positions.new_zeros((len(self.counts), self.size))
         self.present[self.batch, self.slot] = 1.
         self.width = model.density_width
-        active = self.mask & (self.k2 > 0)
+        # the mean potential of a periodic cell is zero; that of an isolated system follows its charges and the
+        # local potentials of its atoms
+        active = self.mask & ((self.k2 > 0) | self.absolute[:, None])
         self.coulomb = torch.where(active, FIELD_CONSTANT/self.k2.clamp_min(1.e-30), 0.)
+        if bool(self.absolute.any()):
+            if bool((self.wire & (data['total_charge'].reshape(-1) != 0)).any()):
+                raise ValueError('A charged wire has no finite energy: a wire must be neutral')
+            self.coulomb = torch.where(active & self.absolute[:, None],
+                                       isolated_coulomb(self, positions, pbc), self.coulomb)
         self.slab_factor = FIELD_CONSTANT/self.volume*self.slab
         self.external = data['external_field'].reshape(-1, 3)
         self.field = (self.external*self.normal).sum(-1)
@@ -121,8 +174,9 @@ class FourierSpace:
         self.order = self.modes[None].expand(len(self.counts), -1, -1).gather(
             -1, self.axes[:, None, None].expand(-1, len(self.modes), 1)).squeeze(-1)
         self.attrs = self.pack(data['node_attrs'])
-        # vacuum level of the neutral atoms in the zero-mean potential of periodic DFT
-        self.vacuum_reference = self.attrs.sum(1)@model.vacuum_reference_integrals/self.volume
+        # vacuum level of the neutral atoms in the zero-mean potential of periodic DFT; an isolated system has the
+        # potential of the vacuum as its zero
+        self.vacuum_reference = self.attrs.sum(1)@model.vacuum_reference_integrals/self.volume*(pbc.sum(-1) >= 2)
         self.counter_charge_sheet(model, data, positions)
 
         # the nonzero modes inside the cutoff, a half space of them first
@@ -269,12 +323,13 @@ class FourierSpace:
 
 
 def coefficient_kernels(space, source_volume):
-    """Fourier kernels of the Gaussian multipoles to max_l, then of the local amplitudes to completion_max_l."""
+    """Fourier kernels of the density of the Gaussian multipoles to max_l, then of the potential of the local
+    amplitudes to completion_max_l."""
     sigma, count = space.width, space.num_moments
     scales = space.k.new_tensor([sigma**l for l in component_orders(max(space.max_l, space.completion_max_l))])
     shapes = space.harmonics[..., :len(scales)]*scales
     re, im = phase_factors(space.max_l, -1., space.k)
-    multipoles = (space.smooth*space.poisson)[..., None]*shapes[..., :count]
+    multipoles = space.smooth[..., None]*shapes[..., :count]
     real, imag = [multipoles*re], [multipoles*im]
     re, im = phase_factors(space.completion_max_l, 1., space.k)
     for l in range(space.completion_max_l+1):
@@ -287,7 +342,7 @@ def coefficient_kernels(space, source_volume):
 
 
 def coefficient_contributions(state, space):
-    """Potential modes of the multipoles and of the local amplitudes, as (real, imag)."""
+    """Density modes of the multipoles and potential modes of the local amplitudes, as (real, imag)."""
     cosine, sine = torch.bmm(space.co, state), torch.bmm(space.si, state)
     kr, ki = space.kernels
     real = kr*cosine+ki*sine
@@ -308,7 +363,9 @@ def point_modes(values, space):
     """Fourier modes sum_i v_i exp(-ik.r_i) / V of values (graphs, atoms) on the atoms, as (real, imag)."""
     cosine, sine = torch.bmm(space.co, values[..., None]), torch.bmm(space.si, values[..., None])
     modes = space.expand(torch.cat((cosine, -sine), -1))
-    total = torch.stack(((space.k2 == 0)*values.sum(-1, keepdim=True), torch.zeros_like(space.k2)), -1)
+    # the mean of a periodic cell, outside its selected modes
+    total = torch.stack((((space.k2 == 0) & ~space.absolute[:, None])*values.sum(-1, keepdim=True),
+                         torch.zeros_like(space.k2)), -1)
     return (modes+total)/space.volume[:, None, None]
 
 

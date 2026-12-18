@@ -503,6 +503,10 @@ def main() -> None:
             continue
         logging.info(f"Loaded model from epoch {latest_checkpoint_epoch}")
         model.to(device)
+        if args.model == "PotentialResponse":
+            # the saved model has the energy zeros (E0s) of its own weights
+            from mace_scf.utils.foundation import condition_energy
+            condition_energy(model, train_loader, device)
 
         for param in model.parameters():
             param.requires_grad = True

@@ -146,6 +146,7 @@ def train(
         if "ScheduleFree" in type(optimizer).__name__:
             optimizer.train()
 
+        constants = None
         for batch in train_loader:
             _, opt_metrics = take_step(
                 model=model_to_train,
@@ -160,6 +161,9 @@ def train(
                 debug_grad_log_frequency=debug_grad_log_frequency,
                 opt_step=opt_step,
             )
+            if "level_constants" in opt_metrics:
+                rows = opt_metrics.pop("level_constants")
+                constants = rows if constants is None else constants+rows
             if rank == 0:
                 opt_metrics["mode"] = "opt"
                 opt_metrics["epoch"] = epoch
@@ -183,6 +187,23 @@ def train(
             opt_step += 1
         if train_sampler is not None:
             torch.distributed.barrier()
+            if constants is not None:
+                constants = constants.to(device)
+                torch.distributed.all_reduce(constants)
+                constants = constants.cpu()
+        if constants is not None and float(constants[:, :-1].diagonal().sum()) > 0.0:
+            # a stage that trains no level: its level constants are the least-squares constants of the Fermi and
+            # vacuum labels of the training frames, the least-squares step of the errors of this epoch added
+            step = torch.linalg.lstsq(constants[:, :-1], constants[:, -1:], rcond=1.e-10, driver="gelsd").solution[:, 0]
+            levels = getattr(model, "module", model)
+            with torch.no_grad():
+                levels.fermi_level_offset += step[0].to(levels.fermi_level_offset)
+                levels.vacuum_reference_integrals += step[1:].to(levels.vacuum_reference_integrals)
+            if epoch % eval_interval == 0:
+                integrals = [round(x, 2) for x in levels.vacuum_reference_integrals.tolist()]
+                logging.info(f"Fermi level offset {float(levels.fermi_level_offset):.4f} V, potential integrals "
+                             f"{integrals} eV A^3: the least-squares constants of the Fermi and vacuum labels of the "
+                             f"training frames, in a stage that trains no level")
 
         # Validate
         if "ScheduleFree" in type(optimizer).__name__:
@@ -350,11 +371,36 @@ def take_step(
     )
     loss = loss_fn(pred=output, ref=batch)
     loss.backward()
+    constants = None
+    levels = getattr(model, "module", model)
+    if (hasattr(levels, "fermi_level_offset")
+            and not {"fermi_level", "fermi_level_per_atom"} & set(loss_fn.loss_fns)):
+        # a stage that trains no level reads its level constants from the labels of its training frames. Normal
+        # equations of this batch: a Fermi label sees the offset and the potential integrals of the elements over
+        # the volume, a vacuum label the integrals alone. A stage that trains the vacuum potential keeps the integrals.
+        with torch.no_grad():
+            cell = batch.cell.reshape(-1, 3, 3).double()
+            volume = (cell[:, 0]*torch.linalg.cross(cell[:, 1], cell[:, 2])).sum(-1).abs()
+            density = scatter_sum(batch.node_attrs.double(), batch.batch, dim=0, dim_size=len(volume))/volume[:, None]
+            density = density*(batch.pbc.reshape(-1, 3).sum(-1) >= 2)[:, None]
+            if "vacuum_potential" in loss_fn.loss_fns or density.shape[1] != len(levels.vacuum_reference_integrals):
+                density = torch.zeros(len(volume), len(levels.vacuum_reference_integrals), dtype=torch.float64,
+                                      device=volume.device)
+            rows, errors = [], []
+            for key, level in (("fermi_level", 1.0), ("vacuum_potential", 0.0)):
+                if output.get(key) is not None and getattr(batch, key, None) is not None:
+                    known = getattr(batch, key+"_weight").reshape(-1) > 0.0
+                    rows.append(torch.cat((torch.full_like(density[:, :1], level), density), -1)[known])
+                    errors.append((getattr(batch, key).reshape(-1)-output[key].detach().reshape(-1)).double()[known])
+            design, error = torch.cat(rows), torch.cat(errors)
+            constants = torch.cat((design.T@design, (design.T@error)[:, None]), -1).cpu()
     del output
     loss_dict = {
         "loss": to_numpy(loss),
         "time": time.time() - start_time,
     }
+    if constants is not None:
+        loss_dict["level_constants"] = constants
 
     if debug_log_grad_summary and _should_log_grad_summary(opt_step, debug_grad_log_frequency):
         loss_dict.update(_scalar_param_grad_summary(model))
@@ -834,7 +880,8 @@ def valid_err_log(
 
 # targets of the FullRMSE epoch line and error table: name, column, unit, digits, metric of evaluate (in thousandths
 # of its unit) and the loss terms that train it. Energy and forces are always shown, every other target where the
-# frames have its label or a loss trains it.
+# frames have its label or a loss trains it. No loss trains the band edges (None): they are shown where the frames
+# have a Fermi level and a band gap.
 FULL_RMSE = (
     ("E_per_atom", "E / meV / atom", "meV", 1, "rmse_e_per_atom", ()),
     ("F", "F / meV / A", "meV / A", 1, "rmse_f", ()),
@@ -854,8 +901,8 @@ FULL_RMSE = (
     ("EF", "EF / meV", "meV", 1, "rmse_fermi_level", ("fermi_level", "fermi_level_per_atom")),
     ("WF", "WF / meV", "meV", 1, "rmse_work_function", ("vacuum_potential",)),
     ("ESPvac", "ESPvac / mV", "mV", 1, "rmse_vacuum_potential", ("vacuum_potential",)),
-    ("VBM_CBM", "VBM_CBM / meV", "meV", 1, "rmse_band_edges", ("band_edges",)),
-    ("Eg", "Eg / meV", "meV", 1, "rmse_band_gap", ("band_edges", "dos")),
+    ("VBM_CBM", "VBM_CBM / meV", "meV", 1, "rmse_vbm_cbm", None),
+    ("Eg", "Eg / meV", "meV", 1, "rmse_band_gap", ("band_gap", "dos")),
     ("DOS", "DOS / me / atom", "me", 1, "rmse_dos", ("dos",)),
 )
 
@@ -877,7 +924,7 @@ def full_rmse_targets(loss_fn, *metrics):
         label = "/".join(f"{w:g}" for w in widths.get(metric, ()))
         keys = [f"rmse_{metric}_{w:g}A" for w in widths[metric]] if metric in widths else [metric]
         held = metric != "rmse_total_charge" and any(isinstance(m.get(key), float) for m in metrics for key in keys)
-        if not needs or terms & set(needs) or held:
+        if needs == () or terms & set(needs or ()) or held:
             shown.append((f"{name}({label} A)" if label else name, column.format(label), unit, digits, keys))
     return shown
 
@@ -932,7 +979,7 @@ class ResponseErrors:
         self.numbers = getattr(model, "atomic_numbers", None)
         self.smearing_widths = fourier_smearing_widths(loss_fn)
         self.deltas = {key: [] for key in ("energy", "fermi_level", "vacuum_potential", "work_function", "band_gap",
-                                           "band_edges", "dos", "magnetic_moment")}
+                                           "vbm_cbm", "dos", "magnetic_moment")}
         self.frames = {key: [] for key in ("energy", "fermi_level", "work_function", "band_gap")}
         self.fourier = {}
 
@@ -955,11 +1002,12 @@ class ResponseErrors:
             keep("work_function", batch.vacuum_potential - batch.fermi_level - output["vacuum_potential"]
                  + output["fermi_level"], observed & (batch.fermi_level_weight > 0.0))
         if output.get("band_gap") is not None:
-            edges = batch.band_edges.reshape(-1, 2)
-            observed = batch.band_edges_weight > 0.0
-            keep("band_gap", edges[:, 1] - edges[:, 0] - output["band_gap"], observed)
-            keep("band_edges", edges - torch.stack((output["valence_band_maximum"], output["conduction_band_minimum"]),
-                                                   -1), observed)
+            observed = batch.band_gap_weight > 0.0
+            keep("band_gap", batch.band_gap - output["band_gap"], observed)
+            # the band edges of DFT lie half its band gap below and above its Fermi level
+            edges = batch.fermi_level[:, None] + 0.5 * batch.band_gap[:, None] * batch.band_gap.new_tensor([-1.0, 1.0])
+            keep("vbm_cbm", edges - torch.stack((output["valence_band_maximum"], output["conduction_band_minimum"]),
+                                                -1), observed & (batch.fermi_level_weight > 0.0))
         if output.get("dos_electrons") is not None:
             squares, observed = dos_squared_errors(batch, output)
             keep("dos", squares.sqrt(), observed & (batch.dos_weight > 0.0))

@@ -240,9 +240,9 @@ class AtomicResponse(nn.Module):
         passed = passed_states(band, place, moves, self.dos_width, 2*band.shape[-1]//len(self.dos_centers))[0]
         return background[..., None]*moves*self.dos_width-passed.flip(-1)
 
-    def band_edges(self, coefficients, level, opening, mask, count, splitting=None, tolerance=1.e-10):
-        """Distances of the valence band maximum below and of the conduction band minimum above the Fermi level: where
-        the band states of every cell hold count (cells,) holes below and count electrons above it.
+    def band_gap(self, coefficients, level, opening, mask, count, splitting=None, tolerance=1.e-10):
+        """The parts of the band gap below and above the Fermi level: the distances at which the band states of every
+        cell hold count (cells,) holes below and count electrons above it.
 
         Newton steps inside a bracket find both, and one differentiable step at the root gives the derivatives.
         """
@@ -274,7 +274,7 @@ class AtomicResponse(nn.Module):
                     break
             slope = torch.maximum(held(*fixed, distance)[1], floor[:, None])
         value = held(band, place, distance)[0]
-        # an edge beyond the energy range stays there, with the derivative asking for the missing states
+        # a part beyond the energy range stays there, with the derivative asking for the missing states
         value = value-torch.where(reached, 0., value.detach())
-        edges = distance-value/slope
-        return edges[:, 0], edges[:, 1]
+        parts = distance-value/slope
+        return parts[:, 0], parts[:, 1]

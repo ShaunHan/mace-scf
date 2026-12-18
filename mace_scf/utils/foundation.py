@@ -1,3 +1,4 @@
+import ast
 import inspect
 import logging
 from copy import deepcopy
@@ -36,6 +37,7 @@ def build_potential_response(args, model_config, train_loader, atomic_energies):
     else:
         mean, std = mace.modules.scaling_classes[args.scaling](train_loader, atomic_energies)
     energy_range = dos_reach(train_loader.dataset)
+    formal = ast.literal_eval(args.atomic_formal_charges)
     logging.info(f'The states of every atom reach {energy_range:.2f} eV to either side of its neutral level')
     model = PotentialResponse(
         **model_config,
@@ -51,6 +53,8 @@ def build_potential_response(args, model_config, train_loader, atomic_energies):
         spin_polarized=any('fourier_magnetization_density' in head.get('info_keys', {})
                            for head in args.heads.values()),
         vector_layers=vector_layers,
+        # the atoms of the elements without a formal charge, e.g. a metal, share what the others leave over
+        atomic_formal_charges=[float(formal.get(int(z), 0.)) for z in model_config['atomic_numbers']],
     ).to(args.device)
     if foundation is not None:
         adopt_foundation(model, foundation)
@@ -117,12 +121,13 @@ def adopt_foundation(model, foundation):
                  f'{float(foundation.r_max):g} A' + (', with its pair repulsion' if model.pair_repulsion else ''))
 
 
-def starting_errors(model, loader, device, forces=False):
-    """Energy zeros by element fitted to the energy errors per atom of 64 training frames, the errors before and
-    after the fit, and the squared force errors."""
+def starting_errors(model, loader, device, forces=False, size=64):
+    """Energy zeros by element fitted to the energy errors per atom of size training frames (all with None), the
+    errors before and after the fit, and the squared force errors."""
     fractions, residuals, weights, squares = [], [], [], []
     dataset = loader.dataset
-    panel = torch.linspace(0, len(dataset)-1, min(len(dataset), 64)).round().long().unique().tolist()
+    size = len(dataset) if size is None else min(len(dataset), size)
+    panel = torch.linspace(0, len(dataset)-1, size).round().long().unique().tolist()
     for batch in torch_geometric.dataloader.DataLoader([dataset[i] for i in panel], batch_size=loader.batch_size,
                                                        shuffle=False):
         batch = batch.to(device)
@@ -170,11 +175,14 @@ def start_energy_readouts(model, loader, args):
 
 @torch.no_grad()
 def condition_energy(model, loader, device):
-    """Starting energy zeros by element, fitted to the energies per atom of 64 training frames."""
-    delta, before, after, _ = starting_errors(model, loader, device)
+    """Energy zeros by element (E0s), the least-squares fit of the energies per atom of all training frames to the
+    model, as MACE's estimated E0s: those of the starting model stay fixed in the training, and every saved model
+    gets those of its own weights."""
+    delta, before, after, _ = starting_errors(model, loader, device, size=None)
     model.atomic_energies_fn.atomic_energies.add_(delta.to(device).reshape_as(model.atomic_energies_fn.atomic_energies))
-    logging.info(f'Energy zeros shifted by {delta.tolist()} eV, from {len(before)} training frames: energy per atom '
-                 f'{float(before.square().mean().sqrt())*1e3:.1f} -> {float(after.square().mean().sqrt())*1e3:.1f} meV')
+    logging.info(f'Energy zeros (E0s) shifted by {delta.tolist()} eV, the least-squares fit to the {len(before)} '
+                 f'training frames: energy per atom {float(before.square().mean().sqrt())*1e3:.1f} -> '
+                 f'{float(after.square().mean().sqrt())*1e3:.1f} meV')
 
 
 class FusedConvolution(torch.nn.Module):

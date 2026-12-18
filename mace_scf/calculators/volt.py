@@ -17,6 +17,8 @@ class MACEVoltCalculator(Calculator):
     With constant_potential the counter charge acts through electrostatics only, and with
     insulating_atom_charge_constraint the states of every atom further than insulating_level_range (eV, by default
     INSULATING_LEVEL_RANGE of atomic_response) from its neutral level keep the electrons of the neutral atom.
+    With return_band_properties the results also hold valence_band_maximum, conduction_band_minimum and band_gap,
+    read from the states of the model at its own Fermi level.
     """
 
     implemented_properties = ['energy', 'free_energy', 'forces', 'dipole', 'charges', 'fermi_level',
@@ -25,7 +27,7 @@ class MACEVoltCalculator(Calculator):
                               'band_gap', 'magmom', 'magmoms']
 
     def __init__(self, model_path, device='cuda', default_dtype='float64', constant_potential=False,
-                 enable_cueq=False, band_edges=False, insulating_atom_charge_constraint=False,
+                 enable_cueq=False, return_band_properties=False, insulating_atom_charge_constraint=False,
                  insulating_level_range=INSULATING_LEVEL_RANGE, info_keys=None, **kwargs):
         Calculator.__init__(self, **kwargs)
         torch_tools.set_default_dtype(default_dtype)
@@ -37,7 +39,7 @@ class MACEVoltCalculator(Calculator):
         self.model.counter_charge_overlap = not constant_potential
         self.model.eval().requires_grad_(False)
         self.constant_potential = constant_potential
-        self.band_edges = bool(band_edges)
+        self.return_band_properties = bool(return_band_properties)
         self.insulating_atom_charge_constraint = bool(insulating_atom_charge_constraint)
         self.insulating_level_range = float(insulating_level_range)
         if not self.insulating_level_range > 0.:
@@ -58,23 +60,22 @@ class MACEVoltCalculator(Calculator):
     def calculate(self, atoms=None, properties=None, system_changes=all_changes):
         Calculator.calculate(self, atoms, properties, system_changes)
         keys = self.keyspec.info_keys
-        if not self.atoms.pbc.all():
+        if self.atoms.pbc.sum() == 2:
             needed = ['dipole_correction_fraction']
             if self.constant_potential or self.atoms.info.get(keys['counter_charge'], 0.):
                 needed += ['counter_charge_fraction', 'counter_charge_width']
             missing = [keys[name] for name in needed if keys[name] not in self.atoms.info]
             if missing:
                 raise ValueError(f'A slab needs {missing} in atoms.info, as fractions along its non-periodic axis')
-            if self.atoms.pbc.sum() == 2:
-                axis = int(np.flatnonzero(~self.atoms.pbc)[0])
-                center = (float(self.atoms.info[keys['dipole_correction_fraction']])+.5) % 1.
-                if np.abs(self.atoms.get_scaled_positions(wrap=False)[:, axis]-center).max() > .5:
-                    raise ValueError('The atoms of a slab must lie within half a cell of the plane half a cell from '
-                                     'the dipole correction plane (atoms.positions in that periodic image)')
+            axis = int(np.flatnonzero(~self.atoms.pbc)[0])
+            center = (float(self.atoms.info[keys['dipole_correction_fraction']])+.5) % 1.
+            if np.abs(self.atoms.get_scaled_positions(wrap=False)[:, axis]-center).max() > .5:
+                raise ValueError('The atoms of a slab must lie within half a cell of the plane half a cell from '
+                                 'the dipole correction plane (atoms.positions in that periodic image)')
         config = mace.data.config_from_atoms(self.atoms, key_specification=self.keyspec)
         data = mace_scf.data.ExtAtomicData.from_config(config, z_table=self.z_table, cutoff=float(self.model.r_max))
         batch = torch_geometric.batch.Batch.from_data_list([data]).to(self.device)
-        output = self.model(batch.to_dict(), compute_force=True, band_edges=self.band_edges,
+        output = self.model(batch.to_dict(), compute_force=True, return_band_properties=self.return_band_properties,
                             insulating_atom_charge_constraint=self.insulating_atom_charge_constraint,
                             insulating_level_range=self.insulating_level_range)
         output = {key: value.detach() if isinstance(value, torch.Tensor) else value for key, value in output.items()}
@@ -95,7 +96,7 @@ class MACEVoltCalculator(Calculator):
         }
         for key in ('fourier_potential', 'k_vectors_grid_shape', 'k_vectors_mask'):
             self.results[key] = output[key].cpu().numpy()
-        if self.band_edges:
+        if self.return_band_properties:
             for key in ('valence_band_maximum', 'conduction_band_minimum', 'band_gap'):
                 self.results[key] = float(output[key][0])
         if 'magnetic_moments' in output:

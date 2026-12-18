@@ -7,7 +7,7 @@ heads:
       dipole: vasp_dipole
       external_field: external_field
       fermi_level: vasp_efermi
-      band_edges: vasp_band_edges
+      band_gap: vasp_band_gap
       dos: vasp_dos
       fourier_density: vasp_rho_fftn_shifted
       fourier_potential: vasp_phi_fftn_shifted
@@ -40,7 +40,7 @@ ema_decay: 0.999
 clip_grad: 10.0
 eval_interval: 5
 patience: 1000
-max_num_epochs: 300
+max_num_epochs: 401
 restart_latest: false
 save_cpu: true
 keep_checkpoints: true
@@ -142,7 +142,7 @@ train_schedule:
   4:
     name: stage4
     start: 200
-    end: 299
+    end: 400
     lr: 0.00001
     loss:
       energy_per_atom: 10000.0

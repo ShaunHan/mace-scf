@@ -336,22 +336,6 @@ def get_param_options(model, args):
                     "weight_decay": 0.0 if group.endswith("_references") else args.field_block_weight_decay,
                 }
             )
-        param_options["params"].append(
-            {
-                "name": "energy_zeros",
-                "params": [model.atomic_energies_fn.atomic_energies],
-                "weight_decay": 0.0,
-            }
-        )
-        if isinstance(model.vacuum_reference_integrals, torch.nn.Parameter):
-            # fitted to the labels where no proto potentials give them, and trained
-            param_options["params"].append(
-                {
-                    "name": "neutral_atoms",
-                    "params": [model.vacuum_reference_integrals],
-                    "weight_decay": 0.0,
-                }
-            )
         if hasattr(model, "replay_head"):
             # its backbone is the model's own
             param_options["params"].append(

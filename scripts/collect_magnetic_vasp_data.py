@@ -254,7 +254,7 @@ def plugin_forces(outdir, forces, normal):
     return forces + (difference.mean(0) @ normal) * normal
 
 
-def band_edges(kpoints):
+def vbm_cbm(kpoints):
     """The valence band maximum and conduction band minimum at zero temperature, or None.
 
     In every spin channel the electrons of the run fill its lowest bands at every k point, so that the smearing does
@@ -339,25 +339,26 @@ def collect_job(outdir):
     atoms.calc = None
     atoms.set_constraint()
     atoms.arrays["vasp_forces"] = forces
-    # The Fermi level and the band edges come from the eigenvalues at zero temperature, so that no smearing changes
+    # The Fermi level and the band gap come from the eigenvalues at zero temperature, so that no smearing changes
     # them. A neutral cell with a gap above 0.1 eV has its Fermi level in the middle of the gap (VASP's EFERMI =
-    # MIDGAP) and its band edges at the highest occupied and the lowest unoccupied eigenvalue; a metal has both edges
-    # at its Fermi level; a charged cell keeps VASP's Fermi level and has no band edge label. vasp_dos is counted
-    # from this level.
-    edges = band_edges(kpoints)
-    gapped = abs(charge) < 1e-6 and edges is not None and edges[1] - edges[0] > 0.1
+    # MIDGAP), so that its band edges lie half the band gap below and above the Fermi level; a neutral metal has
+    # VASP's Fermi level and a band gap of zero; a charged cell keeps VASP's Fermi level and has no band gap
+    # label. vasp_dos is counted from this level.
+    edges = vbm_cbm(kpoints)
+    neutral = abs(charge) < 1e-6
+    gapped = neutral and edges is not None and edges[1] - edges[0] > 0.1
     atoms.info = {
         "config_type": "slab" if slab else "bulk",
         "vasp_free_energy": float(energy),
         "vasp_efermi": 0.5 * (edges[0] + edges[1]) if gapped else fermi,
-        "vasp_band_edges": np.array([edges[0], edges[1]] if gapped else [fermi, fermi], dtype=float),
         "total_charge": float(charge),
         "counter_charge": float(counter),
         "external_field": external_field,
         "vasp_dipole": dipole,
         "config_dipole_weight": np.eye(3)[axis] if slab else np.zeros(3),
-        "config_band_edges_weight": float(abs(charge) < 1e-6),
     }
+    if neutral:
+        atoms.info["vasp_band_gap"] = float(edges[1] - edges[0]) if gapped else 0.0
     if slab:
         atoms.info[f"dipole_correction_{'xyz'[axis]}frac"] = correction
     places = [key for key in ("counter_charge_center", "counter_charge_xfrac", "counter_charge_yfrac",

@@ -6,7 +6,7 @@ heads:
       energy: vasp_free_energy
       external_field: external_field
       fermi_level: vasp_efermi
-      band_edges: vasp_band_edges
+      band_gap: vasp_band_gap
       dos: vasp_dos
       fourier_density: vasp_rho_fftn_shifted
       fourier_potential: vasp_phi_fftn_shifted
@@ -39,7 +39,7 @@ ema_decay: 0.99
 clip_grad: 10.0
 eval_interval: 5
 patience: 1000
-max_num_epochs: 301
+max_num_epochs: 401
 restart_latest: false
 save_cpu: true
 keep_checkpoints: true
@@ -74,7 +74,7 @@ train_schedule:
         weight: 100.0
         smearing_widths: [0.0, 1.5]
       fermi_level: 100.0
-      band_edges: 100.0
+      band_gap: 100.0
       dos: 100.0
       replay: 1.0
   1:
@@ -92,7 +92,7 @@ train_schedule:
         weight: 100.0
         smearing_widths: [0.0, 1.5]
       fermi_level: 100.0
-      band_edges: 100.0
+      band_gap: 100.0
       dos: 100.0
       replay: 1.0
   2:
@@ -110,7 +110,7 @@ train_schedule:
         weight: 100.0
         smearing_widths: [0.0, 1.5]
       fermi_level: 100.0
-      band_edges: 100.0
+      band_gap: 100.0
       dos: 100.0
       replay: 1.0
   3:
@@ -132,13 +132,13 @@ train_schedule:
         weight: 100.0
         smearing_widths: [0.0, 1.5]
       fermi_level: 100.0
-      band_edges: 100.0
+      band_gap: 100.0
       dos: 100.0
       replay: 1.0
   4:
     name: stage4
     start: 250
-    end: 300
+    end: 349
     lr: 0.0005
     embedding_lr: 0.00005
     interactions_decay_lr: 0.00005
@@ -154,6 +154,28 @@ train_schedule:
         weight: 100.0
         smearing_widths: [0.0, 1.5]
       fermi_level: 100.0
-      band_edges: 100.0
+      band_gap: 100.0
+      dos: 100.0
+      replay: 1.0
+  5:
+    name: stage5
+    start: 350
+    end: 400
+    lr: 0.0001
+    embedding_lr: 0.00001
+    interactions_decay_lr: 0.00001
+    interactions_no_decay_lr: 0.00001
+    products_lr: 0.00001
+    loss:
+      energy_per_atom: 1000.0
+      forces: 500.0
+      fourier_density:
+        weight: 100.0
+        smearing_widths: [3.0]
+      fourier_potential:
+        weight: 100.0
+        smearing_widths: [0.0, 1.5]
+      fermi_level: 100.0
+      band_gap: 100.0
       dos: 100.0
       replay: 1.0
