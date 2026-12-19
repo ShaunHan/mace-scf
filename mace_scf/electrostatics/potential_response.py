@@ -81,7 +81,8 @@ class PotentialResponse(ScaleShiftMACE):
                  atomic_formal_charges=None, **kwargs):
         super().__init__(keep_last_layer_irreps=True, **kwargs)
         irreps = o3.Irreps(str(self.products[0].linear.irreps_out))
-        if {ir for _, ir in irreps} != {o3.Irrep('0e'), o3.Irrep('1o')}:
+        # the response reads the scalars and vectors; higher irreps of the backbone (2e, ...) feed its energy alone
+        if not {o3.Irrep('0e'), o3.Irrep('1o')} <= {ir for _, ir in irreps}:
             raise ValueError('PotentialResponse needs scalar and vector features, e.g. hidden_irreps 64x0e + 64x1o')
         self.read_layers()
         self.layout = 'mul_ir'
