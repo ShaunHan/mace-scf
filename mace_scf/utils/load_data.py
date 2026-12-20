@@ -270,8 +270,10 @@ def load_train_valid_sets_from_xyz(args: argparse.Namespace,  config_type_weight
     # energies
     if atomic_energies_dict is None or len(atomic_energies_dict) == 0:
         # if args.train_file.endswith(".xyz"):
+        # the frames with an energy label: a frame in a bulk field has none
         atomic_energies_dict = get_atomic_energies(
-            args.E0s, collections.train, z_table
+            args.E0s, [config for config in collections.train if config.properties.get("energy") is not None],
+            z_table
         )
     atomic_energies: np.ndarray = np.array(
         [atomic_energies_dict[z] for z in z_table.zs]

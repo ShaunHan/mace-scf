@@ -275,6 +275,11 @@ class PotentialResponse(ScaleShiftMACE):
         forces = None
         if compute_force:
             forces = -gradients[2] if gradients[2] is not None else torch.zeros_like(positions)
+            if space.bulk_field:
+                # the force q E of a field on the charges of a bulk cell, whose energy holds the dipoles of the atoms
+                # alone (observe)
+                pull = (space.external*space.bulk[:, None])[data['batch']]
+                forces = forces+space.unpack(state[..., 0])[:, None]*pull
         fermi_level = -gradients[0]
         # dE/dQ along Q_cc = -Q, the voltage between the electrode and the counter charge
         cell_voltage = -fermi_level-(gradients[1] if gradients[1] is not None else torch.zeros_like(fermi_level))
@@ -352,12 +357,18 @@ class PotentialResponse(ScaleShiftMACE):
         dipole = moments[..., :1]*(space.pack(positions)-space.origin[:, None])
         dipole = (dipole+moments[..., 1:4] if count > 1 else dipole).sum(1)
         normal_dipole = (dipole*space.normal).sum(-1)
+        field_energy = (dipole*space.external).sum(-1)
+        if space.bulk_field:
+            # the charges of a periodic cell have no dipole: a field on a bulk cell acts on the dipoles of its atoms,
+            # and forward adds the force q E on every charge
+            atomic = moments[..., 1:4].sum(1) if count > 1 else torch.zeros_like(dipole)
+            field_energy = torch.where(space.bulk, (atomic*space.external).sum(-1), field_energy)
         deformation = space.coulomb*torch.view_as_complex(coarse.contiguous())-torch.view_as_complex(
             regular.contiguous())
         counter_energy = (space.volume*(space.counter_density.conj()*deformation).real.sum(-1)
                           + space.slab_factor*normal_dipole*space.counter_moment+space.counter_energy)
         electrostatic = (.5*space.volume*(coarse.square().sum(-1)*space.coulomb).sum(-1)
-                         + .5*space.slab_factor*normal_dipole.square()-(dipole*space.external).sum(-1)
+                         + .5*space.slab_factor*normal_dipole.square()-field_energy
                          + counter_energy-(self.fermi_level_offset+space.vacuum_reference)*charge)
         smooth = torch.where(space.mask, torch.exp(-.5*sigma**2*space.k2), 1.)
         boundary = space.field-space.slab_factor*(normal_dipole+space.counter_moment)

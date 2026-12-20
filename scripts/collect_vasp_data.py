@@ -35,9 +35,25 @@ OUT_VALID_XYZ = BASE_PATH / "combined_VASP_shifted_valid.xyz"
 def get_output_dirs():
     folders = sorted((p for p in BASE_PATH.glob("vasp_*") if p.is_dir()),
                      key=lambda p: int(p.name.split("_")[1]))
-    return [folder / f"output_{i}" for folder in folders for i in range(CHUNK_SIZE)
-            if int(folder.name.split("_")[1]) + i not in SKIP_IDS
-            and (folder / f"output_{i}").is_dir()]
+    outputs = [folder / f"output_{i}" for folder in folders for i in range(CHUNK_SIZE)
+               if int(folder.name.split("_")[1]) + i not in SKIP_IDS
+               and (folder / f"output_{i}").is_dir()]
+    # the done field runs of a frame, output_<i>/field_<k> of scripts/dft_runs_SiOx.py
+    return [path for output in outputs for path in [output] + sorted(
+        (p for p in output.glob("field_*") if (p / "dft_metadata.json").is_file()),
+        key=lambda p: int(p.name.split("_")[1]))]
+
+
+def bulk_field(outdir):
+    """The field (V/A) of a VASP run in a homogeneous field (EFIELD_PEAD, along which it pulls a positive charge), from
+    its INCAR, or None. Only with LPEAD_RELAX are its forces those of the field."""
+    incar = (outdir / "INCAR").read_text(errors="replace") if (outdir / "INCAR").is_file() else ""
+    value = re.search(r"^\s*EFIELD_PEAD\s*=\s*([^#!\n]+)", incar, re.M | re.I)
+    if value is None or not np.any(field := np.array(value.group(1).split()[:3], dtype=float)):
+        return None
+    if not re.search(r"^\s*LPEAD_RELAX\s*=\s*\.?T", incar, re.M | re.I):
+        raise ValueError(f"A run in a field (EFIELD_PEAD) needs LPEAD_RELAX = .TRUE. for its forces: {outdir}")
+    return field
 
 
 def read_grid(path, atoms, reader):
@@ -132,6 +148,8 @@ def fourier_data(outdir, atoms, parameters, axis, plugin=False):
         potential = read_grid(outdir / "LOCPOT", atoms, Locpot)
         # The in-run proto is VASP's first ICHARG=2 potential, the neutral atoms for every charge state.
         proto_path = outdir / "LOCPOT_proto"
+        if not proto_path.is_file() and outdir.name.startswith("field_"):
+            proto_path = outdir.parent / "LOCPOT_proto"  # a field run has the atoms of its zero-field run
         if not proto_path.is_file():
             if plugin:
                 raise ValueError(f"Charged plug-in run without its in-run LOCPOT_proto: {outdir}")
@@ -297,7 +315,10 @@ def collect_job(outdir):
     counter = -charge if plugin else 0.0
     slab = plugin or bool(parameters["ldipol"])
     axis = meta["slab_axis"] if plugin else (int(parameters["idipol"]) - 1 if slab else None)
-    external_field = np.zeros(3)
+    field = bulk_field(outdir)
+    if field is not None and slab:
+        raise ValueError(f"A field from EFIELD_PEAD needs a bulk cell, not a slab: {outdir}")
+    external_field = np.zeros(3) if field is None else field
     dipole = np.zeros(3)
     if slab:
         if axis not in (0, 1, 2):
@@ -344,6 +365,11 @@ def collect_job(outdir):
     }
     if neutral:
         atoms.info["vasp_band_gap"] = float(edges[1] - edges[0]) if gapped else 0.0
+    if field is not None:
+        # A run in a homogeneous field has the energy of VASP's electric enthalpy and levels shifted by the field: its
+        # labels are the forces, density and potential.
+        for key in ("vasp_free_energy", "vasp_efermi", "vasp_band_gap"):
+            atoms.info.pop(key, None)
     if slab:
         atoms.info[f"dipole_correction_{'xyz'[axis]}frac"] = correction
     places = [key for key in ("counter_charge_center", "counter_charge_xfrac", "counter_charge_yfrac",
@@ -358,10 +384,10 @@ def collect_job(outdir):
         atoms.info["config_stress_weight"] = 0.
         atoms.info["config_virials_weight"] = 0.
     data = fourier_data(outdir, atoms, parameters, axis, plugin)
-    dos = dos_label(kpoints, parameters, atoms.info["vasp_efermi"])
-    if dos is None:
+    dos = None if field is not None else dos_label(kpoints, parameters, atoms.info["vasp_efermi"])
+    if dos is None and field is None:
         print(f"Note {outdir}: no vasp_dos; vasprun.xml has no eigenvalues, or its bands end at the Fermi level")
-    else:
+    elif dos is not None:
         atoms.info["vasp_dos"] = np.round(dos, 3)  # One row for the cell, in states/eV.
     if plugin:
         planar = data["planar_electron_density"]
@@ -391,7 +417,8 @@ def collect_job(outdir):
         add_fourier_targets(atoms, data["fourier_potential"], POTENTIAL_SIGMAS, "vasp_phi")
         add_fourier_targets(atoms, data["fourier_proto_potential"], POTENTIAL_SIGMAS, "vasp_proto_phi")
     print(f"Collected {outdir}")
-    return atoms, outdir.parent.name, outdir
+    # the VASP batch, which holds the field runs of its frames too
+    return atoms, outdir.relative_to(BASE_PATH).parts[0], outdir
 
 
 def same_results(atoms, other):

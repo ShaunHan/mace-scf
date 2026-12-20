@@ -161,10 +161,16 @@ class FourierSpace:
                                        isolated_coulomb(self, positions, pbc), self.coulomb)
         self.slab_factor = FIELD_CONSTANT/self.volume*self.slab
         self.external = data['external_field'].reshape(-1, 3)
-        self.field = (self.external*self.normal).sum(-1)
-        if bool(((self.external-self.field[:, None]*self.normal).abs().amax(-1) > 1.e-10).any()
-                or ((self.field != 0) & ~self.slab).any()):
-            raise ValueError('An applied field must be normal to a slab')
+        # a slab takes a field along its normal, a bulk cell one in any direction, a molecule, cluster or wire none
+        self.bulk = pbc.all(-1)
+        self.field = (self.external*self.normal).sum(-1)*self.slab
+        stray = self.external-self.field[:, None]*self.normal-self.external*self.bulk[:, None]
+        if bool((stray.abs().amax(-1) > 1.e-10).any()):
+            raise ValueError('An applied field must be normal to a slab or act on a bulk cell')
+        # a field on a bulk cell drives the dipoles of its atoms (multipole_terms) and pulls its charges (forward), also
+        # a zero field that is differentiated (scripts/predict_dielectric.py)
+        self.bulk_field = bool(((self.external != 0).any(-1) & self.bulk).any()) or (
+            self.external.requires_grad and bool(self.bulk.any()))
         # the dipole correction plane; the slab is centred half a cell from it
         self.branch = data['dipole_correction_fraction'].reshape(-1).remainder(1.)
         self.branch_center = (self.branch+.5).remainder(1.)*self.slab
@@ -316,6 +322,9 @@ class FourierSpace:
             linear = (slope[:, None]*self.zn)[..., None]
             if self.max_l > 0:
                 normal = (self.width*slope)[:, None]*self.normal
+                if self.bulk_field:
+                    # a periodic cell has no potential of a uniform field: it acts on the dipoles of the atoms alone
+                    normal = normal+self.width*self.external*self.bulk[:, None]
                 linear = torch.cat((linear, normal[:, None, :].expand(-1, self.size, -1)), -1)
             drive = moment_projection(self.counter_coulomb, self)+F.pad(linear, (0, self.num_moments-linear.shape[-1]))
             self.drive = (drive*self.present[..., None]).transpose(1, 2).flatten(1)

@@ -572,10 +572,12 @@ def evaluate(
         response_errors.add(batch, output)
 
         if output.get("energy") is not None and batch.energy is not None:
-            E_computed = True
-            delta_es_list.append(batch.energy - output["energy"])
+            # the frames with an energy label; a frame in a bulk field has none
+            labelled = batch.energy_weight > 0.0
+            E_computed = E_computed or bool(labelled.any())
+            delta_es_list.append((batch.energy - output["energy"])[labelled])
             delta_es_per_atom_list.append(
-                (batch.energy - output["energy"]) / (batch.ptr[1:] - batch.ptr[:-1])
+                ((batch.energy - output["energy"]) / (batch.ptr[1:] - batch.ptr[:-1]))[labelled]
             )
         if output.get("forces") is not None and batch.forces is not None:
             Fs_computed = True
@@ -992,8 +994,7 @@ class ResponseErrors:
             if key in self.frames:
                 self.frames[key] += [name for name, kept in zip(names, observed.tolist()) if kept]
         if output.get("energy") is not None and batch.energy is not None:
-            observed = torch.ones_like(batch.energy, dtype=torch.bool)
-            keep("energy", (batch.energy - output["energy"]) / num_atoms, observed)
+            keep("energy", (batch.energy - output["energy"]) / num_atoms, batch.energy_weight > 0.0)
         if output.get("fermi_level") is not None and batch.fermi_level is not None:
             keep("fermi_level", batch.fermi_level - output["fermi_level"], batch.fermi_level_weight > 0.0)
         if output.get("vacuum_potential") is not None:
