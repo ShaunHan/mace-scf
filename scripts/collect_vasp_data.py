@@ -35,13 +35,9 @@ OUT_VALID_XYZ = BASE_PATH / "combined_VASP_shifted_valid.xyz"
 def get_output_dirs():
     folders = sorted((p for p in BASE_PATH.glob("vasp_*") if p.is_dir()),
                      key=lambda p: int(p.name.split("_")[1]))
-    outputs = [folder / f"output_{i}" for folder in folders for i in range(CHUNK_SIZE)
-               if int(folder.name.split("_")[1]) + i not in SKIP_IDS
-               and (folder / f"output_{i}").is_dir()]
-    # the done field runs of a frame, output_<i>/field_<k> of scripts/dft_runs_SiOx.py
-    return [path for output in outputs for path in [output] + sorted(
-        (p for p in output.glob("field_*") if (p / "dft_metadata.json").is_file()),
-        key=lambda p: int(p.name.split("_")[1]))]
+    return [folder / f"output_{i}" for folder in folders for i in range(CHUNK_SIZE)
+            if int(folder.name.split("_")[1]) + i not in SKIP_IDS
+            and (folder / f"output_{i}").is_dir()]
 
 
 def bulk_field(outdir):
@@ -148,8 +144,6 @@ def fourier_data(outdir, atoms, parameters, axis, plugin=False):
         potential = read_grid(outdir / "LOCPOT", atoms, Locpot)
         # The in-run proto is VASP's first ICHARG=2 potential, the neutral atoms for every charge state.
         proto_path = outdir / "LOCPOT_proto"
-        if not proto_path.is_file() and outdir.name.startswith("field_"):
-            proto_path = outdir.parent / "LOCPOT_proto"  # a field run has the atoms of its zero-field run
         if not proto_path.is_file():
             if plugin:
                 raise ValueError(f"Charged plug-in run without its in-run LOCPOT_proto: {outdir}")
@@ -417,8 +411,7 @@ def collect_job(outdir):
         add_fourier_targets(atoms, data["fourier_potential"], POTENTIAL_SIGMAS, "vasp_phi")
         add_fourier_targets(atoms, data["fourier_proto_potential"], POTENTIAL_SIGMAS, "vasp_proto_phi")
     print(f"Collected {outdir}")
-    # the VASP batch, which holds the field runs of its frames too
-    return atoms, outdir.relative_to(BASE_PATH).parts[0], outdir
+    return atoms, outdir.parent.name, outdir
 
 
 def same_results(atoms, other):
