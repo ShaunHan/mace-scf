@@ -72,7 +72,7 @@ def extended_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--atomic_multipoles_smearing_width", type=float, default=1.5)
     parser.add_argument("--kspace_cutoff_factor", type=float, default=1.0)
     # the hybridization samples every periodic cell as a crystal at least this wide (A); molecules take the Gamma point
-    parser.add_argument("--bloch_length", type=float, default=32.0)
+    parser.add_argument("--bloch_length", type=float, default=16.0)
     parser.add_argument("--atomic_formal_charges", type=str, default="{}")
     parser.add_argument(
         "--formal_charges_from_data", action="store_true", default=False

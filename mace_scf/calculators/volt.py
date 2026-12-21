@@ -18,13 +18,18 @@ class MACEVoltCalculator(Calculator):
     insulating_atom_charge_constraint the states of every atom further than insulating_level_range (eV, by default
     INSULATING_LEVEL_RANGE of atomic_response) from its neutral level keep the electrons of the neutral atom.
     With return_band_properties the results also hold valence_band_maximum, conduction_band_minimum and band_gap,
-    read from the states of the model at its own Fermi level.
+    read from the states of the model at its own Fermi level. The states fill with the Fermi-Dirac function at the
+    electronic temperature in atoms.info (electronic_temperature, K, zero by default), and with excited_electrons in
+    atoms.info the results also hold quasi_fermi_level_splitting, dE/dX, the quasi-Fermi level of the excited
+    electrons above that of the valence states; fermi_level, -dE/dQ at fixed excited electrons, lies between them.
+    The band gap and the DOS of an excited state are those of its ground state, and its band edges are NaN: they have
+    no Fermi level of the ground state to lie at.
     """
 
     implemented_properties = ['energy', 'free_energy', 'forces', 'dipole', 'charges', 'fermi_level',
                               'vacuum_potential', 'work_function', 'cell_voltage', 'she_offset',
                               'electrode_potential_she', 'valence_band_maximum', 'conduction_band_minimum',
-                              'band_gap', 'magmom', 'magmoms']
+                              'band_gap', 'magmom', 'magmoms', 'quasi_fermi_level_splitting']
 
     def __init__(self, model_path, device='cuda', default_dtype='float64', constant_potential=False,
                  enable_cueq=False, return_band_properties=False, insulating_atom_charge_constraint=False,
@@ -46,7 +51,7 @@ class MACEVoltCalculator(Calculator):
             raise ValueError('insulating_level_range must be a positive energy (eV)')
         self.z_table = AtomicNumberTable([int(z) for z in self.model.atomic_numbers])
         names = ('total_charge', 'counter_charge', 'counter_charge_width', 'counter_charge_fraction',
-                 'dipole_correction_fraction', 'external_field')
+                 'dipole_correction_fraction', 'external_field', 'electronic_temperature', 'excited_electrons')
         self.keyspec = mace.data.KeySpecification(info_keys={**{name: name for name in names}, **(info_keys or {})},
                                                   arrays_keys={})
 
@@ -99,6 +104,8 @@ class MACEVoltCalculator(Calculator):
         if self.return_band_properties:
             for key in ('valence_band_maximum', 'conduction_band_minimum', 'band_gap'):
                 self.results[key] = float(output[key][0])
+        if 'quasi_fermi_level_splitting' in output:
+            self.results['quasi_fermi_level_splitting'] = float(output['quasi_fermi_level_splitting'][0])
         if 'magnetic_moments' in output:
             self.results['magmoms'] = output['magnetic_moments'].cpu().numpy()
             self.results['magmom'] = float(output['magnetic_moment'][0])

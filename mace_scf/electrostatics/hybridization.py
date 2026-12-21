@@ -10,7 +10,7 @@ from torch.autograd.function import once_differentiable
 # Gauss-Legendre nodes of the integral over imaginary energies
 NODES = 16
 # width (A) of the crystal that the Bloch phases of a periodic cell sample along each of its periodic directions
-BLOCH_LENGTH = 32.
+BLOCH_LENGTH = 16.
 
 
 def imaginary_energies(scale):
@@ -117,18 +117,20 @@ def bloch_grid(cell, crossed, length):
 class Hybridization(nn.Module):
     """Energy that the orbitals of the atoms gain when bonded atoms share their electrons.
 
-    Every atom has s and p orbitals (s alone for a response of charges alone; hydrogen and helium start without p),
-    each one state per spin, as full as the atom fills the band states of its density of states (not its background):
-    the state lies where a Fermi function as wide as the states of the density of states fills it as far, at the Fermi
-    level for a half-filled atom, far below it for a filled one and far above it for an empty one, shifted for each
-    shell by a readout of the features of the response. The orbitals of two atoms closer than the cutoff couple by
-    Slater-Koster hoppings, ss sigma, sp sigma, pp sigma and pp pi: radial functions of the distance times the amplitude
-    of the orbital of either atom. hybridization_energy sums every path of the electrons through the bonds of a frame:
-    half-filled orbitals near the Fermi level carry the energy of a bond far along a conjugated chain or through a
-    metal, filled and empty orbitals keep it near. A periodic cell stands for its infinite crystal: a bond to an image
-    in the cell m carries the Bloch phase exp(2 pi i k.m), and the energy is the mean over the wave vectors k of
-    bloch_grid, which samples a crystal at least bloch_length wide, so that a path that winds around the cell is not
-    taken for one that closes in the crystal.
+    Every atom has s and p orbitals (s alone for a response of charges alone; hydrogen and helium start without p), each
+    one state per spin, as full as the atom fills the band states of both spins (not its background), so that both spins
+    hybridize alike: the state lies where a Fermi function as wide as the states of the density of states fills it as
+    far, at the Fermi level for a half-filled atom, far below it for a filled one and far above it for an empty one,
+    shifted for each shell by a readout of the features of the response. The orbitals of two atoms closer than the
+    cutoff couple by Slater-Koster hoppings, ss sigma, sp sigma, pp sigma and pp pi: radial functions of the distance
+    times the amplitude of the orbital of either atom. hybridization_energy sums every path of the electrons through the
+    bonds of a frame: half-filled orbitals near the Fermi level carry the energy of a bond far along a conjugated chain
+    or through a metal, filled and empty orbitals keep it near. A periodic cell stands for its infinite crystal: a bond
+    to an image in the cell m carries the Bloch phase exp(2 pi i k.m), and the energy is the mean over the wave vectors
+    k of bloch_grid, which samples a crystal at least bloch_length wide, so that a path that winds around the cell is
+    not taken for one that closes in the crystal. The energy enters with a learned strength that starts at zero: a model
+    starts from its backbone, a finetune from its foundation model, and the energy of the shared orbitals, and with it
+    their pull on the density of states, grows only as far as the data ask for it.
     """
 
     def __init__(self, r_max, atomic_numbers, width, max_l=1, num_basis=8, num_cutoff_basis=5,
@@ -147,6 +149,7 @@ class Hybridization(nn.Module):
         self.species_amplitude = nn.Parameter(torch.tensor(valence, dtype=torch.get_default_dtype()))
         self.amplitude_readout = nn.Linear(width, self.shells)
         self.level_readout = nn.Linear(width, self.shells)
+        self.strength = nn.Parameter(torch.zeros(()))
         for readout in (self.amplitude_readout, self.level_readout):
             nn.init.zeros_(readout.weight)
             nn.init.zeros_(readout.bias)
@@ -154,8 +157,9 @@ class Hybridization(nn.Module):
 
     def couplings(self, chemical, attrs, space, edge_index, vectors, lengths, unit_shifts, grid):
         """Bloch sums of the hoppings between the orbitals of every frame at its wave vectors, as pairs of the wave
-        vectors (indices into grid) and their matrices (wave vectors, atoms*orbitals, atoms*orbitals): one pair of real
-        matrices and, for small cells, one of complex ones."""
+        vectors (indices into grid) and their matrices (wave vectors, orbitals, orbitals) over the orbitals of the atoms
+        of their frame: one pair for every size of frame, real at the Gamma point and the zone boundary and complex
+        elsewhere."""
         amplitude = space.unpack(attrs@self.species_amplitude+self.amplitude_readout(chemical))
         sender, receiver = edge_index
         first, second = amplitude[sender], amplitude[receiver]
@@ -172,11 +176,10 @@ class Hybridization(nn.Module):
                 + (t[:, 2]-t[:, 3])[:, None, None]*u[:, :, None]*u[:, None, :])
             block = torch.cat((torch.cat((ss[:, None, None], sp[:, None, :]), -1),
                                torch.cat((ps[:, :, None], pp), -1)), 1)
-        o, size = self.orbitals, space.size*self.orbitals
+        o = self.orbitals
         orbital = torch.arange(o, device=lengths.device)
         rows = (space.slot[sender]*o)[:, None]+orbital
         cols = (space.slot[receiver]*o)[:, None]+orbital
-        place = rows[:, :, None]*size+cols[:, None, :]
         frames, steps, counts, _, real = grid
         # every edge with every wave vector of its frame
         edge_frame = space.batch[sender]
@@ -189,13 +192,14 @@ class Hybridization(nn.Module):
         # turns of the phase exp(2 pi i k.m) of an edge to the image of its receiver in the cell m, in units of 1/prod(n)
         total = counts.prod(-1)[wave]
         turns = (steps[wave]*unit_shifts.round().long()[edge]*(total[:, None]//counts[wave])).sum(-1) % total
-        position = torch.where(real, torch.cumsum(real, 0), torch.cumsum(~real, 0))-1
+        # the matrices of a frame span the orbitals of its own atoms
+        sizes = torch.tensor(space.counts, device=lengths.device)[frames]*o
         groups = []
-        for kind in (True, False):
-            which = torch.nonzero(real == kind).squeeze(-1)
-            if len(which) == 0:
-                continue
-            pick = real[wave] == kind
+        for kind, size in sorted({(bool(r), int(s)) for r, s in zip(real.tolist(), sizes.tolist())}, reverse=True):
+            which = torch.nonzero((real == kind) & (sizes == size)).squeeze(-1)
+            position = torch.zeros_like(sizes)
+            position[which] = torch.arange(len(which), device=lengths.device)
+            pick = (real[wave] == kind) & (sizes[wave] == size)
             e, w, n, turn = edge[pick], wave[pick], total[pick], turns[pick]
             if kind:
                 # the Gamma point and the zone boundary: phases +1 and -1, exact
@@ -203,35 +207,29 @@ class Hybridization(nn.Module):
             else:
                 angle = 2.*math.pi*turn.to(block.dtype)/n.to(block.dtype)
                 value = block[e]*torch.polar(torch.ones_like(angle), angle)[:, None, None]
-            flat = (position[w][:, None, None]*size*size+place[e]).flatten()
+            flat = (position[w][:, None, None]*size*size+rows[e][:, :, None]*size+cols[e][:, None, :]).flatten()
             groups.append((which, value.new_zeros(len(which)*size*size).index_add(0, flat, value.flatten()).view(
                 len(which), size, size)))
         return groups
 
-    def forward(self, chemical, attrs, space, edge_index, vectors, lengths, unit_shifts, band, places, spin_polarized,
-                width, scale):
+    def forward(self, chemical, attrs, space, edge_index, vectors, lengths, unit_shifts, band, places, width, scale):
         """band (frames, atoms, states) are the electrons of the band states of every atom, places their depths below
-        the Fermi level (eV), those of both spins side by side when spin_polarized, each state a Gaussian step of half
-        width width; unit_shifts are the cells of the receivers of the edges."""
+        the Fermi level (eV), those of both spins side by side for spin-polarized data, each state a Gaussian step of
+        half width width; unit_shifts are the cells of the receivers of the edges."""
         crossed = lengths.new_zeros(len(space.counts), 3).index_add(
             0, space.batch[edge_index[0]], (unit_shifts != 0).to(lengths.dtype)) > 0
         grid = bloch_grid(space.cell, crossed, self.bloch_length)
         groups = self.couplings(chemical, attrs, space, edge_index, vectors, lengths, unit_shifts, grid)
         frames, share = grid[0], grid[3]
         offsets = self.level_readout(chemical)[..., self.shell_of_orbital]
-        spins = 2 if spin_polarized else 1
         weight = torch.log(torch.where(band > 0., band, 1.))
-        filled = torch.special.log_ndtr(2.**.5*places/width)
-        empty = torch.special.log_ndtr(-2.**.5*places/width)
+        # the level a Fermi function as wide as the states fills as far as the atom fills its band states of both
+        # spins: both spins hybridize alike, and the spin splitting stays with the band states
+        filling = width*(torch.logsumexp(weight+torch.special.log_ndtr(-2.**.5*places/width), -1)
+                         - torch.logsumexp(weight+torch.special.log_ndtr(2.**.5*places/width), -1))
+        levels = (filling[..., None]+offsets).flatten(-2)
         total = lengths.new_zeros(len(space.counts))
-        for k in range(spins):
-            part = slice(k*band.shape[-1]//spins, (k+1)*band.shape[-1]//spins)
-            # the level a Fermi function as wide as the states fills as far as the atom fills its band states
-            filling = width*(torch.logsumexp(weight[..., part]+empty[..., part], -1)
-                             - torch.logsumexp(weight[..., part]+filled[..., part], -1))
-            levels = (filling[..., None]+offsets).flatten(-2)
-            for which, couplings in groups:
-                total = total.index_add(0, frames[which],
-                                        share[which]*hybridization_energy(levels[frames[which]], couplings, scale))
-        # without spin polarization both spins hybridize alike
-        return total*(3-spins)
+        for which, couplings in groups:
+            total = total.index_add(0, frames[which], share[which]*hybridization_energy(
+                levels[frames[which], :couplings.shape[-1]], couplings, scale))
+        return 2.*self.strength*total

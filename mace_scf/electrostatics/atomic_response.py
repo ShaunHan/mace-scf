@@ -1,5 +1,7 @@
+import functools
 import math
 
+import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -27,6 +29,58 @@ REACH = 6
 # range, set per run by insulating_level_range, is the middle of the ranges that keep the chemistry and remove the
 # dielectric breakdown of the water (1.3 to 1.7 eV at IrO2(110))
 INSULATING_LEVEL_RANGE = 1.5
+# Boltzmann constant (eV/K)
+BOLTZMANN = 8.617333262e-5
+# Gaussian steps whose sum is the Fermi-Dirac function (fermi_nodes): its occupations to 1.2e-4, and its tails to 1%
+# down to exp(-30)
+FERMI_NODES = 8
+
+
+@functools.lru_cache
+def fermi_nodes(count=FERMI_NODES):
+    """Gauss nodes v and weights c of the distribution of K^2, K Kolmogorov distributed. The logistic distribution is a
+    scale mixture of Gaussians of standard deviation 2K (Stefanski 1991), so that the Fermi-Dirac function of an
+    electronic temperature T is sum_k c_k erfc(e/s_k)/2, s_k^2 = 8 v_k (k_B T)^2, exact as count grows; one node is
+    the Sommerfeld width s^2 = 2 (pi k_B T)^2/3, and count nodes keep the Sommerfeld series to (k_B T)^(4 count - 2)."""
+    k = np.linspace(0., 8., 400001)[1:]
+    j = np.arange(1, 11)[:, None]
+    # the Kolmogorov distribution function by its two series, on intervals whose centres carry their masses
+    distribution = np.where(
+        k < 1., np.sqrt(2.*np.pi)/k*np.exp(-(2*j-1)**2*np.pi**2/(8.*np.minimum(k, 1.)**2)).sum(0),
+        1.-2.*((-1.)**(j-1)*np.exp(-2.*j**2*np.maximum(k, 1.)**2)).sum(0))
+    mass, square = np.diff(distribution, prepend=0.), (k-.5*k[0])**2
+    # the Stieltjes procedure: the recurrence of the orthogonal polynomials of the masses, and its Jacobi matrix
+    a, b = np.zeros(count), np.zeros(count)
+    previous, current, norm_previous = np.zeros_like(k), np.ones_like(k), 1.
+    for i in range(count):
+        norm = mass@current**2
+        a[i], b[i] = mass@(square*current**2)/norm, norm/norm_previous
+        previous, current, norm_previous = current, (square-a[i])*current-(b[i] if i else 0.)*previous, norm
+    nodes, vectors = np.linalg.eigh(np.diag(a)+np.diag(np.sqrt(b[1:]), 1)+np.diag(np.sqrt(b[1:]), -1))
+    return nodes, b[0]*vectors[0]**2
+
+
+def thermal_widths(width, temperature):
+    """Widths (cells, nodes) and weights (nodes,) of the Gaussian steps whose sum fills states of width width with the
+    Fermi-Dirac function at the electronic temperature (K, (cells, 1)), convolved with their own Gaussian: exact at
+    zero temperature, where every width is width, and when the temperature is far wider than the states."""
+    nodes, weights = fermi_nodes()
+    thermal = BOLTZMANN*temperature
+    return torch.sqrt(width**2+8.*thermal.square()*thermal.new_tensor(nodes)), thermal.new_tensor(weights)
+
+
+def thermal_fill(place, width, thermal=None):
+    """Electrons, density of states and integral of the electrons over the level of states of width width at place
+    below the level (cells, atoms, energies), in units of width: a Gaussian step of width width, or with thermal
+    (thermal_widths) the Fermi-Dirac filling at an electronic temperature."""
+    if thermal is None:
+        x = place/width
+        return gaussian_step(x), gaussian(x), gaussian_ramp(x)
+    widths, weights = thermal
+    t = widths[:, None, None, :]
+    x = place[..., None]/t
+    return ((gaussian_step(x)*weights).sum(-1), (gaussian(x)*(width/t)*weights).sum(-1),
+            (gaussian_ramp(x)*(t/width)*weights).sum(-1))
 
 
 def positive(x):
@@ -98,7 +152,9 @@ class AtomicResponse(nn.Module):
     The density of states is a sum of Gaussians on a grid of energies with no energy at its centre. The band opening
     moves the lower half of the grid down and the upper half up by half of it, and the band offset moves the grid on
     the axis of the potential at the atom. The background is a constant density of states, not counted in the band
-    edges. Each spin holds half of the states, split by the spin splitting.
+    edges. Each spin holds half of the states, split by the spin splitting. At an electronic temperature the states
+    fill with the Fermi-Dirac function (thermal_widths), and charges and energies count from the neutral atom at zero
+    temperature.
     """
 
     def __init__(self, num_scalars, num_vectors, num_layers, num_elements, num_sources, energy_range=ENERGY_RANGE,
@@ -198,40 +254,87 @@ class AtomicResponse(nn.Module):
         half = .5*splitting[..., None]
         return .5*torch.cat((band, band), -1), torch.cat((place-half, place+half), -1)
 
-    def charge(self, coefficients, level, opening, background, origin=None, splitting=None, reach=None):
+    def charge(self, coefficients, level, opening, background, origin=None, splitting=None, reach=None, thermal=None):
         """Charge of every atom, its states from origin to level, and its density of states at level. With reach, of
         its states within reach (eV) of origin only; a state leaves this range as a Gaussian step as wide as the
-        states."""
+        states. With thermal (thermal_widths), the states fill with the Fermi-Dirac function at an electronic
+        temperature, from the neutral atom at zero temperature."""
         w = self.dos_width
         origin = torch.zeros_like(level) if origin is None else origin
         if splitting is not None:
             half = .5*splitting
-            up = self.charge(coefficients, level-half, opening, background, origin-half, reach=reach)
-            down = self.charge(coefficients, level+half, opening, background, origin+half, reach=reach)
+            up = self.charge(coefficients, level-half, opening, background, origin-half, reach=reach, thermal=thermal)
+            down = self.charge(coefficients, level+half, opening, background, origin+half, reach=reach,
+                               thermal=thermal)
             return .5*(up[0]+down[0]), .5*(up[1]+down[1])
-        x, x0 = self.places(level, opening)/w, self.places(origin, opening)/w
+        x0 = self.places(origin, opening)/w
         if reach is not None:
             coefficients = coefficients*gaussian_step(reach/w-x0.abs())
-        dq = (coefficients*(gaussian_step(x)-gaussian_step(x0))).sum(-1)*w+background*(level-origin)
-        return dq, (coefficients*gaussian(x)).sum(-1)+background
+        filled, density, _ = thermal_fill(self.places(level, opening), w, thermal)
+        dq = (coefficients*(filled-gaussian_step(x0))).sum(-1)*w+background*(level-origin)
+        return dq, (coefficients*density).sum(-1)+background
 
-    def moments(self, coefficients, level, opening, background, splitting):
-        """Magnetic moment of every atom (Bohr magnetons)."""
-        return .5*(self.charge(coefficients, level+.5*splitting, opening, background)[0]
-                   - self.charge(coefficients, level-.5*splitting, opening, background)[0])
-
-    def energy(self, coefficients, level, origin, opening, background, splitting=None, reach=None):
-        """Integral of the charge over the level, from origin to level."""
+    def conduction(self, coefficients, level, opening, partition, origin=None, splitting=None, reach=None,
+                   thermal=None):
+        """Electrons of the conduction states of every atom at level, its states below partition (those its ground
+        state leaves empty) with a floor of DOS_FLOOR from partition, their density of states at level, and the
+        integral of the electrons over the level, from origin to level."""
+        origin = torch.zeros_like(level) if origin is None else origin
         if splitting is not None:
             half = .5*splitting
-            return .5*(self.energy(coefficients, level+half, origin+half, opening, background, reach=reach)
-                       + self.energy(coefficients, level-half, origin-half, opening, background, reach=reach))
+            up = self.conduction(coefficients, level-half, opening, partition-half, origin-half, reach=reach,
+                                 thermal=thermal)
+            down = self.conduction(coefficients, level+half, opening, partition+half, origin+half, reach=reach,
+                                   thermal=thermal)
+            return tuple(.5*(a+b) for a, b in zip(up, down))
         w = self.dos_width
-        x, x0, span = self.places(level, opening)/w, self.places(origin, opening)/w, level-origin
+        x0 = self.places(origin, opening)/w
         if reach is not None:
             coefficients = coefficients*gaussian_step(reach/w-x0.abs())
-        return (coefficients*(w*(gaussian_ramp(x)-gaussian_ramp(x0))
-                              - span[..., None]*gaussian_step(x0))).sum(-1)*w+.5*background*span.square()
+        states = coefficients*gaussian_step(self.places(partition, opening)/w)
+        empty, density, ramp = thermal_fill(-self.places(level, opening), w, thermal)
+        start = thermal_fill(-self.places(origin, opening), w, thermal)[2]
+        span = level-origin
+        return ((states*empty).sum(-1)*w+DOS_FLOOR*(partition-level), (states*density).sum(-1)+DOS_FLOOR,
+                (states*w*(start-ramp)).sum(-1)*w+DOS_FLOOR*span*(partition-origin-.5*span))
+
+    def moments(self, coefficients, level, opening, background, splitting, thermal=None, excitation=None):
+        """Magnetic moment of every atom (Bohr magnetons). With excitation = (partition, gap), of the excited state
+        whose conduction states fill to level - gap."""
+        half = .5*splitting
+        moment = .5*(self.charge(coefficients, level+half, opening, background, thermal=thermal)[0]
+                     - self.charge(coefficients, level-half, opening, background, thermal=thermal)[0])
+        if excitation is None:
+            return moment
+        partition, gap = excitation
+
+        def refilled(shift):
+            return (self.conduction(coefficients, level+shift, opening, partition+shift, thermal=thermal)[0]
+                    - self.conduction(coefficients, level+shift-gap[:, None], opening, partition+shift,
+                                      thermal=thermal)[0])
+        return moment+.5*(refilled(half)-refilled(-half))
+
+    def energy(self, coefficients, level, origin, opening, background, splitting=None, reach=None, thermal=None):
+        """Integral of the charge over the level, from origin to level. With thermal, from the states at zero
+        temperature: it holds the free energy the electronic temperature takes from the states, exact for the
+        Fermi-Dirac function (thermal_widths), and the Sommerfeld term of the background, -pi^2 (k_B T)^2 g/6."""
+        if splitting is not None:
+            half = .5*splitting
+            return .5*(self.energy(coefficients, level+half, origin+half, opening, background, reach=reach,
+                                   thermal=thermal)
+                       + self.energy(coefficients, level-half, origin-half, opening, background, reach=reach,
+                                     thermal=thermal))
+        w = self.dos_width
+        x0, span = self.places(origin, opening)/w, level-origin
+        if reach is not None:
+            coefficients = coefficients*gaussian_step(reach/w-x0.abs())
+        ramp = thermal_fill(self.places(level, opening), w, thermal)[2]
+        energy = (coefficients*(w*(ramp-gaussian_ramp(x0))-span[..., None]*gaussian_step(x0))).sum(-1)*w \
+            + .5*background*span.square()
+        if thermal is None:
+            return energy
+        widths, weights = thermal
+        return energy+.25*background*((widths.square()*weights).sum(-1, keepdim=True)-w*w)
 
     def electrons(self, coefficients, level, opening, background, steps, splitting=None):
         """Electrons every atom takes up when the Fermi level rises by k energy spacings, k = -steps to steps."""

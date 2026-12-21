@@ -40,18 +40,6 @@ def get_output_dirs():
             and (folder / f"output_{i}").is_dir()]
 
 
-def bulk_field(outdir):
-    """The field (V/A) of a VASP run in a homogeneous field (EFIELD_PEAD, along which it pulls a positive charge), from
-    its INCAR, or None. Only with LPEAD_RELAX are its forces those of the field."""
-    incar = (outdir / "INCAR").read_text(errors="replace") if (outdir / "INCAR").is_file() else ""
-    value = re.search(r"^\s*EFIELD_PEAD\s*=\s*([^#!\n]+)", incar, re.M | re.I)
-    if value is None or not np.any(field := np.array(value.group(1).split()[:3], dtype=float)):
-        return None
-    if not re.search(r"^\s*LPEAD_RELAX\s*=\s*\.?T", incar, re.M | re.I):
-        raise ValueError(f"A run in a field (EFIELD_PEAD) needs LPEAD_RELAX = .TRUE. for its forces: {outdir}")
-    return field
-
-
 def read_grid(path, atoms, reader):
     grid = reader.from_file(str(path))
     structure = grid.structure
@@ -309,10 +297,7 @@ def collect_job(outdir):
     counter = -charge if plugin else 0.0
     slab = plugin or bool(parameters["ldipol"])
     axis = meta["slab_axis"] if plugin else (int(parameters["idipol"]) - 1 if slab else None)
-    field = bulk_field(outdir)
-    if field is not None and slab:
-        raise ValueError(f"A field from EFIELD_PEAD needs a bulk cell, not a slab: {outdir}")
-    external_field = np.zeros(3) if field is None else field
+    external_field = np.zeros(3)
     dipole = np.zeros(3)
     if slab:
         if axis not in (0, 1, 2):
@@ -359,11 +344,6 @@ def collect_job(outdir):
     }
     if neutral:
         atoms.info["vasp_band_gap"] = float(edges[1] - edges[0]) if gapped else 0.0
-    if field is not None:
-        # A run in a homogeneous field has the energy of VASP's electric enthalpy and levels shifted by the field: its
-        # labels are the forces, density and potential.
-        for key in ("vasp_free_energy", "vasp_efermi", "vasp_band_gap"):
-            atoms.info.pop(key, None)
     if slab:
         atoms.info[f"dipole_correction_{'xyz'[axis]}frac"] = correction
     places = [key for key in ("counter_charge_center", "counter_charge_xfrac", "counter_charge_yfrac",
@@ -378,10 +358,10 @@ def collect_job(outdir):
         atoms.info["config_stress_weight"] = 0.
         atoms.info["config_virials_weight"] = 0.
     data = fourier_data(outdir, atoms, parameters, axis, plugin)
-    dos = None if field is not None else dos_label(kpoints, parameters, atoms.info["vasp_efermi"])
-    if dos is None and field is None:
+    dos = dos_label(kpoints, parameters, atoms.info["vasp_efermi"])
+    if dos is None:
         print(f"Note {outdir}: no vasp_dos; vasprun.xml has no eigenvalues, or its bands end at the Fermi level")
-    elif dos is not None:
+    else:
         atoms.info["vasp_dos"] = np.round(dos, 3)  # One row for the cell, in states/eV.
     if plugin:
         planar = data["planar_electron_density"]

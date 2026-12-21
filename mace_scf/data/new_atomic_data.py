@@ -87,6 +87,8 @@ VOLT_KEYS = (
     "counter_charge",
     "counter_charge_width",
     "counter_charge_fraction",
+    "excited_electrons",
+    "electronic_temperature",
 )
 
 
@@ -123,6 +125,8 @@ class ExtAtomicData(AtomicData):
     counter_charge: torch.Tensor
     counter_charge_width: torch.Tensor
     counter_charge_fraction: torch.Tensor
+    excited_electrons: torch.Tensor  # electrons promoted to the states the ground state leaves empty
+    electronic_temperature: torch.Tensor  # K, of the Fermi-Dirac filling of the states: a setting, not a label
 
     def __init__(
         self,
@@ -402,6 +406,8 @@ class ExtAtomicData(AtomicData):
             counter_charge=label("counter_charge", 0.0),
             counter_charge_width=label("counter_charge_width", 0.0),
             counter_charge_fraction=label("counter_charge_fraction", 0.0),
+            excited_electrons=label("excited_electrons", 0.0),
+            electronic_temperature=label("electronic_temperature", 0.0),
         )
         return cls(
             **volt,
