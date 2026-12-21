@@ -326,8 +326,9 @@ def get_param_options(model, args):
     if args.model == "PotentialResponse":
         # weight decay on the maps of the response, not on its levels and offsets
         groups = {"response": [], "response_references": []}
-        for name, p in model.response.named_parameters():
-            groups["response" if name.endswith("weight") and p.ndim >= 2 else "response_references"].append(p)
+        for part in (model.response, model.hybridization):
+            for name, p in part.named_parameters():
+                groups["response" if name.endswith("weight") and p.ndim >= 2 else "response_references"].append(p)
         for group, params in groups.items():
             param_options["params"].append(
                 {
@@ -364,6 +365,49 @@ def get_param_options(model, args):
             }
         )
     return param_options
+
+
+def get_param_rates(model, args):
+    """Rate factors of the parameters that step at a fraction of the rate of their group (AdamWWithRates).
+
+    Adam moves every weight by about the learning rate per step, so a plain linear map of n inputs moves its output
+    about n times as far as its bias does. The response reads volts and densities of states out of its features
+    through plain linear maps, and its levels act on every charge of a frame at once: one step of these maps at the
+    rate of the MACE layers moved the energy about a hundred times as far as one step of the MACE layers (NaCl
+    clusters, 30 meV/atom against 0.4 meV/atom). Their weights step at 1/n of the rate, so that every output of the
+    response moves per step like its bias (the maximal-update rule of Adam).
+    """
+    if args.model != "PotentialResponse":
+        return {}
+    return {id(module.weight): 1./module.in_features for part in (model.response, model.hybridization)
+            for module in part.modules() if isinstance(module, torch.nn.Linear)}
+
+
+class AdamWWithRates(torch.optim.AdamW):
+    """AdamW in which some parameters step at a fraction of the rate of their group.
+
+    rates maps id(parameter) to its factor f: the parameter steps at f times the learning rate of its group, with the
+    weight decay of its group divided by f, so that it decays per step as its group does. The factors stay out of the
+    optimizer state, whose groups are those of torch.optim.AdamW.
+    """
+
+    def __init__(self, params, rates, **options):
+        super().__init__(params, **options)
+        self.rates = dict(rates)
+
+    def step(self, closure=None):
+        groups, split = self.param_groups, []
+        for group in groups:
+            factors = {}
+            for p in group["params"]:
+                factors.setdefault(self.rates.get(id(p), 1.), []).append(p)
+            split += [{**group, "params": params, "lr": group["lr"]*f, "weight_decay": group["weight_decay"]/f}
+                      for f, params in factors.items()]
+        self.param_groups = split
+        try:
+            return super().step(closure)
+        finally:
+            self.param_groups = groups
 
 
 def get_formal_charges(model_name, formal_charges_from_data, args_atomic_formal_charges, z_table):

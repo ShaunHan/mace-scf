@@ -15,6 +15,7 @@ from .atomic_response import (ENERGY_RANGE, INSULATING_LEVEL_RANGE, RESOLUTION, 
                               gaussian_step)
 from .fourier_space import (FORM_FACTOR_GRID, FourierSpace, amplitude_spectrum, coefficient_contributions,
                             component_orders, moment_projection, point_modes, upstream_basis)
+from .hybridization import BLOCH_LENGTH, Hybridization
 
 # most electrons (e) between a band edge and the Fermi level of a cell, half a state
 BAND_EDGE_ELECTRONS = 1.
@@ -78,7 +79,7 @@ class PotentialResponse(ScaleShiftMACE):
     def __init__(self, density_width=1.5, kspace_cutoff_factor=1., fermi_level_offset=0.,
                  short_range_potential=True, energy_range=ENERGY_RANGE, smearing_width=RESOLUTION,
                  band_edge_density=None, max_l=1, completion_max_l=None, spin_polarized=False, vector_layers=None,
-                 atomic_formal_charges=None, **kwargs):
+                 atomic_formal_charges=None, bloch_length=BLOCH_LENGTH, **kwargs):
         super().__init__(keep_last_layer_irreps=True, **kwargs)
         irreps = o3.Irreps(str(self.products[0].linear.irreps_out))
         # the response reads the scalars and vectors; higher irreps of the backbone (2e, ...) feed its energy alone
@@ -110,6 +111,12 @@ class PotentialResponse(ScaleShiftMACE):
                                        smearing_width=float(smearing_width), max_l=self.max_l,
                                        completion_max_l=self.completion_max_l, spin_polarized=spin_polarized,
                                        vector_layers=vector_layers)
+        # the states of bonded atoms hybridize through orbitals up to the order of the moments, s and p
+        self.hybridization = Hybridization(float(self.r_max), self.atomic_numbers.tolist(),
+                                           self.response.chemical_scalar.out_features,
+                                           max_l=self.max_l, num_basis=self.radial_embedding.out_dim,
+                                           num_cutoff_basis=int(self.radial_embedding.cutoff_fn.p),
+                                           bloch_length=bloch_length)
 
     def __getstate__(self):
         # the replay head of a multihead finetuning is not saved
@@ -247,6 +254,18 @@ class PotentialResponse(ScaleShiftMACE):
         state = torch.cat((moments.reshape(len(mask), count, size).transpose(1, 2), amplitudes), -1)
         return state, energy, level
 
+    def hybridized(self, chemical, response, level, space, data, ctx):
+        """Energy that the orbitals of the atoms gain from hybridizing with those of bonded atoms, at the levels of the
+        minimum: a band state lies at its place below the level of its atom, the Fermi level."""
+        bias, _, coefficients, _, _, band_offset, opening, splitting, _ = response
+        band, place = self.response.spin_states(
+            coefficients, self.response.places(level+self.response.origin(bias, band_offset), opening), splitting)
+        w = self.response.dos_width
+        # imaginary energies centred, on a log scale, between the spacing and the reach of the states
+        scale = (w*float(self.response.dos_centers.abs().max()+.5*w))**.5
+        return self.hybridization(chemical, space.attrs, space, data['edge_index'], ctx.vectors, ctx.lengths,
+                                  data['unit_shifts'], band, place, splitting is not None, w, scale)
+
     def forward(self, data, training=False, compute_force=True, compute_virials=False, compute_stress=False,
                 return_band_properties=False, dos=False, insulating_atom_charge_constraint=False,
                 insulating_level_range=INSULATING_LEVEL_RANGE, **kwargs):
@@ -263,13 +282,13 @@ class PotentialResponse(ScaleShiftMACE):
             positions = ctx.positions
             node_energy, scalars, vectors = self.backbone(data, ctx)
             space = FourierSpace(self, data, positions)
-            response = self.response(*self.response.features(space.pack(scalars), space.pack(vectors)), space.attrs,
-                                     space.present)
+            chemical, vector = self.response.features(space.pack(scalars), space.pack(vectors))
+            response = self.response(chemical, vector, space.attrs, space.present)
             reach = insulating_level_range if insulating_atom_charge_constraint else None
             state, response_energy, level = self.minimum(response, space, charge.to(space.volume), reach)
             electrostatic, observed = self.observe(space, state, positions, charge)
             energy = scatter_sum(node_energy, data['batch'], dim=0, dim_size=len(space.counts))
-            energy = energy+electrostatic+response_energy
+            energy = energy+electrostatic+response_energy+self.hybridized(chemical, response, level, space, data, ctx)
             inputs = [charge, counter, positions] if compute_force else [charge, counter]
             gradients = torch.autograd.grad(energy.sum(), inputs, create_graph=training, allow_unused=True)
         forces = None

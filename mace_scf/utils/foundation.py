@@ -55,6 +55,7 @@ def build_potential_response(args, model_config, train_loader, atomic_energies):
         vector_layers=vector_layers,
         # the atoms of the elements without a formal charge, e.g. a metal, share what the others leave over
         atomic_formal_charges=[float(formal.get(int(z), 0.)) for z in model_config['atomic_numbers']],
+        bloch_length=args.bloch_length,
     ).to(args.device)
     if foundation is not None:
         adopt_foundation(model, foundation)

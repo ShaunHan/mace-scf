@@ -240,7 +240,8 @@ def main() -> None:
     param_options = mace_scf.utils.run_train_utils.get_param_options(model, args)
     optimizer: torch.optim.Optimizer
     if args.optimizer == "adamw":
-        optimizer = torch.optim.AdamW(**param_options)
+        optimizer = mace_scf.utils.run_train_utils.AdamWWithRates(
+            rates=mace_scf.utils.run_train_utils.get_param_rates(model, args), **param_options)
     elif args.optimizer == "schedulefree":
         try:
             from schedulefree import adamw_schedulefree
