@@ -134,7 +134,6 @@ class PotentialResponse(ScaleShiftMACE):
         self.hybridization = Hybridization(float(self.r_max), self.atomic_numbers.tolist(),
                                            self.response.chemical_scalar.out_features,
                                            max_l=self.max_l, num_basis=self.radial_embedding.out_dim,
-                                           num_cutoff_basis=int(self.radial_embedding.cutoff_fn.p),
                                            bloch_length=bloch_length)
 
     def __getstate__(self):
@@ -332,17 +331,15 @@ class PotentialResponse(ScaleShiftMACE):
         state = torch.cat((moments.reshape(len(mask), count, size).transpose(1, 2), amplitudes), -1)
         return state, energy, level, excitation
 
-    def hybridized(self, chemical, response, level, space, data, ctx):
+    def hybridized(self, chemical, response, level, space, data, ctx, training):
         """Energy that the orbitals of the atoms gain from hybridizing with those of bonded atoms, at the levels of the
         minimum: a band state lies at its place below the level of its atom, the Fermi level."""
         bias, _, coefficients, _, _, band_offset, opening, splitting, _ = response
         band, place = self.response.spin_states(
             coefficients, self.response.places(level+self.response.origin(bias, band_offset), opening), splitting)
         w = self.response.dos_width
-        # imaginary energies centred, on a log scale, between the spacing and the reach of the states
-        scale = (w*float(self.response.dos_centers.abs().max()+.5*w))**.5
         return self.hybridization(chemical, space.attrs, space, data['edge_index'], ctx.vectors, ctx.lengths,
-                                  data['unit_shifts'], band, place, w, scale)
+                                  data['unit_shifts'], band, place, w, training)
 
     def forward(self, data, training=False, compute_force=True, compute_virials=False, compute_stress=False,
                 return_band_properties=False, dos=False, insulating_atom_charge_constraint=False,
@@ -381,7 +378,7 @@ class PotentialResponse(ScaleShiftMACE):
             # the orbitals of an excited state hybridize as those of its ground state
             ground_level = level if excitation is None else excitation[0]
             energy = energy+electrostatic+response_energy+self.hybridized(chemical, response, ground_level, space, data,
-                                                                          ctx)
+                                                                          ctx, training)
             inputs = [charge, counter, positions] if compute_force else [charge, counter]
             gradients = torch.autograd.grad(energy.sum(), inputs+([] if electrons is None else [electrons]),
                                             create_graph=training, allow_unused=True)
