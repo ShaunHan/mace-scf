@@ -22,6 +22,7 @@ compute_avg_num_neighbors: true
 atomic_multipoles_max_l: 1
 atomic_multipoles_smearing_width: 1.5
 kspace_cutoff_factor: 1.0
+hybridization: true
 batch_size: 8
 valid_batch_size: 8
 lr: 0.01
@@ -31,6 +32,7 @@ scheduler: ExponentialLR
 lr_scheduler_gamma: 1.0
 weight_decay: 5.0e-7
 field_block_weight_decay: 0.01
+fan_in_rates: true
 ema: true
 ema_decay: 0.99
 clip_grad: 10.0

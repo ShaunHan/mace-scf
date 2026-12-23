@@ -22,21 +22,21 @@ compute_avg_num_neighbors: true
 atomic_multipoles_max_l: 1
 atomic_multipoles_smearing_width: 1.5
 kspace_cutoff_factor: 1.0
-batch_size: 2
-valid_batch_size: 2
-lr: 0.01
+batch_size: 16
+valid_batch_size: 16
+lr: 0.003
 optimizer: adamw
-amsgrad: true
+amsgrad: false
 scheduler: ExponentialLR
 lr_scheduler_gamma: 1.0
-weight_decay: 5.0e-7
+weight_decay: 0.001
 field_block_weight_decay: 0.01
 ema: true
 ema_decay: 0.99
 clip_grad: 10.0
 eval_interval: 2
 patience: 1000
-max_num_epochs: 600
+max_num_epochs: 401
 restart_latest: false
 save_cpu: true
 keep_checkpoints: true
@@ -51,16 +51,40 @@ train_schedule:
   0:
     name: stage1
     start: 0
-    end: 299
-    lr: 0.01
+    end: 49
+    lr: 0.003
     loss:
-      energy_per_atom: 10.0
-      forces: 100.0
+      energy_per_atom: 100.0
+      forces: 500.0
   1:
     name: stage2
-    start: 300
-    end: 599
+    start: 50
+    end: 149
     lr: 0.001
     loss:
       energy_per_atom: 1000.0
-      forces: 1000.0
+      forces: 500.0
+  2:
+    name: stage3
+    start: 150
+    end: 249
+    lr: 0.001
+    loss:
+      energy_per_atom: 10000.0
+      forces: 500.0
+  3:
+    name: stage4
+    start: 250
+    end: 349
+    lr: 0.0005
+    loss:
+      energy_per_atom: 10000.0
+      forces: 500.0
+  4:
+    name: stage5
+    start: 350
+    end: 400
+    lr: 0.0001
+    loss:
+      energy_per_atom: 10000.0
+      forces: 500.0

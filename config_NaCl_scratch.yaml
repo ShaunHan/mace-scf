@@ -31,6 +31,8 @@ scheduler: ExponentialLR
 lr_scheduler_gamma: 1.0
 weight_decay: 5.0e-7
 field_block_weight_decay: 0.01
+fan_in_rates: true
+hybridization: true
 ema: true
 ema_decay: 0.99
 clip_grad: 10.0

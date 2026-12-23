@@ -326,7 +326,7 @@ def get_param_options(model, args):
     if args.model == "PotentialResponse":
         # weight decay on the maps of the response, not on its levels and offsets
         groups = {"response": [], "response_references": []}
-        for part in (model.response, model.hybridization):
+        for part in filter(None, (model.response, model.hybridization)):
             for name, p in part.named_parameters():
                 groups["response" if name.endswith("weight") and p.ndim >= 2 else "response_references"].append(p)
         for group, params in groups.items():
@@ -374,12 +374,14 @@ def get_param_rates(model, args):
     about n times as far as its bias does. The response reads volts and densities of states out of its features
     through plain linear maps, and its levels act on every charge of a frame at once: one step of these maps at the
     rate of the MACE layers moved the energy about a hundred times as far as one step of the MACE layers (NaCl
-    clusters, 30 meV/atom against 0.4 meV/atom). Their weights step at 1/n of the rate, so that every output of the
-    response moves per step like its bias (the maximal-update rule of Adam).
+    clusters, 30 meV/atom against 0.4 meV/atom). With fan_in_rates their weights step at 1/n of the rate, so that every
+    output of the response moves per step like its bias (the maximal-update rule of Adam). This holds levels that no
+    label holds, in training sets of energies and forces. Level, density and potential labels hold them, and need the
+    full rate to correct the formal charges of an oxide.
     """
-    if args.model != "PotentialResponse":
+    if args.model != "PotentialResponse" or not args.fan_in_rates:
         return {}
-    return {id(module.weight): 1./module.in_features for part in (model.response, model.hybridization)
+    return {id(module.weight): 1./module.in_features for part in filter(None, (model.response, model.hybridization))
             for module in part.modules() if isinstance(module, torch.nn.Linear)}
 
 

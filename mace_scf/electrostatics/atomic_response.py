@@ -17,9 +17,10 @@ BACKGROUND_START = 1.e-3
 BACKGROUND_SCALE = 1.e-3
 # density of states (e/V) of every atom at every energy at the start
 DOS_START = .1
-# the states of an atom reach as far to either side of its neutral level as the density of states labels of the
-# training frames reach from the Fermi level (dos_reach of potential_response), ENERGY_RANGE (eV) without labels
-ENERGY_RANGE = 10.
+# the states of an atom reach as far to either side as the farthest state, of a solid or a molecule, that the training
+# labels hold from the Fermi level, and ENERGY_ROOM (eV) further, the room for its level to move with its potential, in
+# the training frames and beyond them (states_range of potential_response); ENERGY_RANGE (eV) without such labels
+ENERGY_RANGE, ENERGY_ROOM = 10., 2.
 # spacing and Gaussian width (eV) of the energies of the states
 RESOLUTION = 0.1
 # a Gaussian step is one or zero beyond REACH energy spacings, to 1e-17

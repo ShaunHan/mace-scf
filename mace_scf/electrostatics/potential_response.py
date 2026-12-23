@@ -11,7 +11,7 @@ from mace.modules.utils import prepare_graph
 from mace.tools.scatter import scatter_sum
 from torch import nn
 
-from .atomic_response import (ENERGY_RANGE, INSULATING_LEVEL_RANGE, RESOLUTION, AtomicResponse,
+from .atomic_response import (ENERGY_RANGE, ENERGY_ROOM, INSULATING_LEVEL_RANGE, RESOLUTION, AtomicResponse,
                               gaussian_step, thermal_widths)
 from .fourier_space import (FORM_FACTOR_GRID, FourierSpace, amplitude_spectrum, coefficient_contributions,
                             component_orders, moment_projection, point_modes, upstream_basis)
@@ -98,7 +98,7 @@ class PotentialResponse(ScaleShiftMACE):
     def __init__(self, density_width=1.5, kspace_cutoff_factor=1., fermi_level_offset=0.,
                  short_range_potential=True, energy_range=ENERGY_RANGE, smearing_width=RESOLUTION,
                  band_edge_density=None, max_l=1, completion_max_l=None, spin_polarized=False, vector_layers=None,
-                 atomic_formal_charges=None, bloch_length=BLOCH_LENGTH, **kwargs):
+                 atomic_formal_charges=None, hybridization=False, bloch_length=BLOCH_LENGTH, **kwargs):
         super().__init__(keep_last_layer_irreps=True, **kwargs)
         irreps = o3.Irreps(str(self.products[0].linear.irreps_out))
         # the response reads the scalars and vectors; higher irreps of the backbone (2e, ...) feed its energy alone
@@ -134,7 +134,7 @@ class PotentialResponse(ScaleShiftMACE):
         self.hybridization = Hybridization(float(self.r_max), self.atomic_numbers.tolist(),
                                            self.response.chemical_scalar.out_features,
                                            max_l=self.max_l, num_basis=self.radial_embedding.out_dim,
-                                           bloch_length=bloch_length)
+                                           bloch_length=bloch_length) if hybridization else None
 
     def __getstate__(self):
         # the replay head of a multihead finetuning is not saved
@@ -375,10 +375,11 @@ class PotentialResponse(ScaleShiftMACE):
                 None if electrons is None else electrons.to(space.volume))
             electrostatic, observed = self.observe(space, state, positions, charge)
             energy = scatter_sum(node_energy, data['batch'], dim=0, dim_size=len(space.counts))
-            # the orbitals of an excited state hybridize as those of its ground state
-            ground_level = level if excitation is None else excitation[0]
-            energy = energy+electrostatic+response_energy+self.hybridized(chemical, response, ground_level, space, data,
-                                                                          ctx, training)
+            energy = energy+electrostatic+response_energy
+            if self.hybridization is not None:
+                # the orbitals of an excited state hybridize as those of its ground state
+                energy = energy+self.hybridized(chemical, response, level if excitation is None else excitation[0],
+                                                space, data, ctx, training)
             inputs = [charge, counter, positions] if compute_force else [charge, counter]
             gradients = torch.autograd.grad(energy.sum(), inputs+([] if electrons is None else [electrons]),
                                             create_graph=training, allow_unused=True)
@@ -541,15 +542,18 @@ def fit_neutral_atoms(frames):
     return integrals, rows
 
 
-def dos_reach(dataset):
-    """How far from the Fermi level (eV) the density of states labels of the training frames reach, ENERGY_RANGE
-    without labels."""
+def states_range(dataset):
+    """How far (eV) the states of every atom reach to either side: ENERGY_ROOM beyond the farthest state that the
+    labels of the training frames hold from the Fermi level, by their density of states or half their band gap (HOMO
+    and LUMO of a molecule), and ENERGY_RANGE without such labels."""
     reach = 0.
     for data in dataset:
         shape = getattr(data, 'dos_shape', None)
         if shape is not None and int(shape.reshape(-1)[0]) > 0:
             reach = max(reach, float(data.dos_energy.abs().max()))
-    return reach if reach > 0. else ENERGY_RANGE
+        if float(data.band_gap_weight) > 0.:
+            reach = max(reach, .5*float(data.band_gap))
+    return reach+ENERGY_ROOM if reach > 0. else ENERGY_RANGE
 
 
 def band_edge_readings(dataset, width):

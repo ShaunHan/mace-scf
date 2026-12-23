@@ -309,14 +309,15 @@ def collate_fft(values, shapes, grid):
     output, offset = [], 0
     for shape in shapes.reshape(-1, 3).tolist():
         size = math.prod(shape)
-        modes = [torch.fft.fftfreq(n, d=1.0 / n, device=values.device).round().long() for n in shape]
-        value = values[offset:offset + size].reshape(shape)
-        offset += size
         target = values.new_zeros(grid)
-        index = [m % g for m, g in zip(modes, grid)]
-        keep = [(m.abs() <= (g - 1) // 2) for m, g in zip(modes, grid)]
-        target[torch.meshgrid(*[i[k] for i, k in zip(index, keep)], indexing="ij")] = value[torch.meshgrid(
-            *[torch.nonzero(k)[:, 0] for k in keep], indexing="ij")] * (math.prod(grid) / size)
+        if size:  # a graph without this label, a molecule among crystals, holds no mode
+            modes = [torch.fft.fftfreq(n, d=1.0 / n, device=values.device).round().long() for n in shape]
+            value = values[offset:offset + size].reshape(shape)
+            offset += size
+            index = [m % g for m, g in zip(modes, grid)]
+            keep = [(m.abs() <= (g - 1) // 2) for m, g in zip(modes, grid)]
+            target[torch.meshgrid(*[i[k] for i, k in zip(index, keep)], indexing="ij")] = value[torch.meshgrid(
+                *[torch.nonzero(k)[:, 0] for k in keep], indexing="ij")] * (math.prod(grid) / size)
         output.append(target.reshape(-1))
     output = torch.stack(output)
     return torch.stack((output.real, output.imag), -1)
