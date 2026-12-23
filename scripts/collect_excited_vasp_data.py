@@ -5,10 +5,11 @@ Every job output_<i> gives two frames at one geometry, in one split: its ground 
 its excited state, the last of its runs with fixed occupations (FERWE), with the excited_electrons X of its
 dft_metadata.json. The excited frame has the free energy of its occupations (VASP's energy without entropy plus their
 Gaussian entropy term, that of VASP's EENTRO for ISMEAR = 0) and the forces, density and potentials of its run. Its
-band gap, DOS and Fermi level are those of its ground state, a frame of its own, so it has none of them.
-vasp_quasi_fermi_level_splitting, the quasi-Fermi level of its conduction bands above that of its valence bands, is
-for validation, not training. Each excited frame reports how far the occupations of its own eigenvalues are from
-those it held, and the share of its highest band that it fills.
+Fermi level, band gap and DOS are those of its ground state, with a weight of 0 (config_<label>_weight), so that they
+count once in the loss and in the errors, in the frame of the ground state. vasp_quasi_fermi_level_splitting, the
+quasi-Fermi level of its conduction bands above that of its valence bands, is for validation, not training. A ground
+state has excited_electrons 0 and a splitting of 0. Each excited frame reports how far the occupations of its own
+eigenvalues are from those it held, and the share of its highest band that it fills.
 """
 from pathlib import Path
 import json
@@ -22,7 +23,7 @@ from pymatgen.io.vasp import Chgcar, Locpot, Outcar
 from scipy.special import erfc, erfcinv
 
 
-BASE_PATH = Path("/gpfs/projects/qm_inorganics/electrocatalysis/SiOx_bulk/dft/excited/")
+BASE_PATH = Path("/gpfs/projects/qm_inorganics/electrocatalysis/SiOx_bulk/dft/")
 PROTO_BASE_PATH = None  # Proto LOCPOTs, only for old runs without their own LOCPOT_proto.
 CHUNK_SIZE = 5
 N_PROCS = 64
@@ -339,7 +340,11 @@ def collect_job(outdir):
         print(f"Skipping {outdir}: its ground state is skipped")
         return []
     excited = collect_run(outdir, meta, outdir.parent.name, excited=True)
-    return [ground] if excited is None else [ground, excited]
+    if excited is None:
+        return [ground]
+    levels = ("vasp_efermi", "vasp_band_gap", "vasp_dos")
+    excited[0].info.update({key: ground[0].info[key] for key in levels if key in ground[0].info})
+    return [ground, excited]
 
 
 def collect_run(outdir, meta, group, excited=None, proto_path=None):
@@ -422,18 +427,19 @@ def collect_run(outdir, meta, group, excited=None, proto_path=None):
         "vasp_free_energy": float(energy),
         "vasp_efermi": 0.5 * (edges[0] + edges[1]) if gapped else fermi,
         "total_charge": float(charge),
+        "excited_electrons": float(meta["excited_electrons"]) if excited else 0.0,
+        "vasp_quasi_fermi_level_splitting": float(splitting) if excited else 0.0,
         "counter_charge": float(counter),
         "external_field": external_field,
         "vasp_dipole": dipole,
         "config_dipole_weight": np.eye(3)[axis] if slab else np.zeros(3),
     }
     if excited:
-        # The Fermi level, the band gap and the DOS of an excited frame are those of its ground state.
-        del atoms.info["vasp_efermi"]
-        atoms.info["excited_electrons"] = float(meta["excited_electrons"])
-        atoms.info["vasp_quasi_fermi_level_splitting"] = float(splitting)
+        del atoms.info["vasp_efermi"]  # collect_job adds that of its ground state
     elif neutral:
         atoms.info["vasp_band_gap"] = float(edges[1] - edges[0]) if gapped else 0.0
+    for name in ("fermi_level", "band_gap", "dos"):
+        atoms.info[f"config_{name}_weight"] = 0.0 if excited else 1.0
     if slab:
         atoms.info[f"dipole_correction_{'xyz'[axis]}frac"] = correction
     places = [key for key in ("counter_charge_center", "counter_charge_xfrac", "counter_charge_yfrac",
