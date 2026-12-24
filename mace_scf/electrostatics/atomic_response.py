@@ -155,7 +155,8 @@ class AtomicResponse(nn.Module):
     the axis of the potential at the atom. The background is a constant density of states, not counted in the band
     edges. Each spin holds half of the states, split by the spin splitting. At an electronic temperature the states
     fill with the Fermi-Dirac function (thermal_widths), and charges and energies count from the neutral atom at zero
-    temperature.
+    temperature. The electrons in the conduction states of an excited state are a charge of their own width, one
+    learned width per element (conduction_extent).
     """
 
     def __init__(self, num_scalars, num_vectors, num_layers, num_elements, num_sources, energy_range=ENERGY_RANGE,
@@ -188,6 +189,7 @@ class AtomicResponse(nn.Module):
         self.species_band_opening = nn.Parameter(torch.zeros(num_elements))
         self.band_opening_readout = nn.Linear(width, 1, bias=False)
         self.background_readout = nn.Linear(width, 1)
+        self.species_conduction_width = nn.Parameter(torch.zeros(num_elements))
         self.spin_polarized = bool(spin_polarized)
         if self.spin_polarized:
             self.species_spin_splitting = nn.Parameter(torch.zeros(num_elements))
@@ -299,9 +301,14 @@ class AtomicResponse(nn.Module):
         return ((states*empty).sum(-1)*w+DOS_FLOOR*(partition-level), (states*density).sum(-1)+DOS_FLOOR,
                 (states*w*(start-ramp)).sum(-1)*w+DOS_FLOOR*span*(partition-origin-.5*span))
 
+    def conduction_extent(self, attrs, width):
+        """What the squared width (A^2) of the charge of the conduction states of every atom has above width^2, that
+        of its other charges: a Gaussian between one and two widths wide, by its element."""
+        return 3.*width**2*torch.sigmoid(attrs@self.species_conduction_width)
+
     def moments(self, coefficients, level, opening, background, splitting, thermal=None, excitation=None):
         """Magnetic moment of every atom (Bohr magnetons). With excitation = (partition, gap), of the excited state
-        whose conduction states fill to level - gap."""
+        whose conduction states fill to level - gap, gap (cells, atoms)."""
         half = .5*splitting
         moment = .5*(self.charge(coefficients, level+half, opening, background, thermal=thermal)[0]
                      - self.charge(coefficients, level-half, opening, background, thermal=thermal)[0])
@@ -311,7 +318,7 @@ class AtomicResponse(nn.Module):
 
         def refilled(shift):
             return (self.conduction(coefficients, level+shift, opening, partition+shift, thermal=thermal)[0]
-                    - self.conduction(coefficients, level+shift-gap[:, None], opening, partition+shift,
+                    - self.conduction(coefficients, level+shift-gap, opening, partition+shift,
                                       thermal=thermal)[0])
         return moment+.5*(refilled(half)-refilled(-half))
 

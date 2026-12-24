@@ -10,11 +10,13 @@ from mace.modules import ScaleShiftMACE
 from mace.modules.utils import prepare_graph
 from mace.tools.scatter import scatter_sum
 from torch import nn
+from torch.nn import functional as F
 
 from .atomic_response import (ENERGY_RANGE, ENERGY_ROOM, INSULATING_LEVEL_RANGE, RESOLUTION, AtomicResponse,
                               gaussian_step, thermal_widths)
 from .fourier_space import (FORM_FACTOR_GRID, FourierSpace, amplitude_spectrum, coefficient_contributions,
-                            component_orders, moment_projection, point_modes, upstream_basis)
+                            component_orders, conduction_density, conduction_projection, moment_projection,
+                            point_modes, upstream_basis)
 from .hybridization import BLOCH_LENGTH, Hybridization
 
 # most electrons (e) between a band edge and the Fermi level of a cell, half a state
@@ -53,25 +55,22 @@ def screened_moments(charges, d0, screening):
 def solve_charges(effective, drive, fixed, slope, bias, target, mask, conduction=None):
     """Charges of the responses linearized as fixed + slope (bias + phi - mu), at total charge target.
 
-    With conduction = (held, states, electrons), the excited state: the charges also lose states gap, and the
-    conduction states hold held - states (bias + phi - mu - gap) electrons, electrons in all, which sets the gap, the
-    quasi-Fermi level splitting, returned too.
+    With conduction = (states, electrons), the excited state: the sites states (a mask) are conduction states, lie
+    gap lower and hold electrons in all, which sets the gap, the quasi-Fermi level splitting, returned too.
     """
     operator = torch.eye(mask.shape[-1], dtype=effective.dtype, device=effective.device)+slope[..., None]*effective
     columns = (fixed+slope*(bias+drive), slope) if conduction is None else (fixed+slope*(bias+drive), slope,
-                                                                            conduction[1])
+                                                                            slope*conduction[0])
     solved = torch.linalg.solve(operator, torch.stack(columns, -1))
     mu = ((solved[..., 0]*mask).sum(-1)-target)/(solved[..., 1]*mask).sum(-1)
     charges = (solved[..., 0]-mu[:, None]*solved[..., 1])*mask
     if conduction is None:
         return charges, mu
-    # the charges and mu fall linearly with the gap, the conduction levels by rate per gap
-    held, states, electrons = conduction
+    # the charges and mu fall linearly with the gap; a cell without conduction states has none
+    states, electrons = conduction
     shift = (solved[..., 2]*mask).sum(-1)/(solved[..., 1]*mask).sum(-1)
     moved = (solved[..., 2]-shift[:, None]*solved[..., 1])*mask
-    phi = effective@torch.stack((charges, moved), -1)
-    rate = 1.-shift[:, None]-phi[..., 1]
-    gap = (electrons-((held-states*(bias+drive-phi[..., 0]-mu[:, None]))*mask).sum(-1))/(states*rate*mask).sum(-1)
+    gap = ((charges*states).sum(-1)+electrons)/((moved*states).sum(-1)+(states.sum(-1) == 0))
     return charges-gap[:, None]*moved, mu-gap*shift, gap
 
 
@@ -91,7 +90,8 @@ class PotentialResponse(ScaleShiftMACE):
     elements without a formal charge share what the formal charges of their frame leave over, so that the charges of
     a frame add up to zero before its states answer. The states fill with the Fermi-Dirac function at the electronic
     temperature of a frame (electronic_temperature, K, zero by default), and the excited electrons of a frame
-    (excited_electrons) fill the states its ground state leaves empty up to their own quasi-Fermi level."""
+    (excited_electrons) fill the states its ground state leaves empty up to their own quasi-Fermi level, as charges
+    as wide as their elements make them."""
 
     newton_steps, newton_tolerance = 200, 1.e-6
 
@@ -196,7 +196,8 @@ class PotentialResponse(ScaleShiftMACE):
     def minimum(self, response, space, charge, reach=None, thermal=None, electrons=None):
         """Minimum of the energy of the responses at total charge charge, by damped Newton steps on its concave dual
         D(p, mu) = -p.Kp/2 - mu Q - sum_i A_i(b_i + v_i - (Kp)_i - mu). Returns the state, the energy of the response,
-        the levels of the atoms and, with electrons, their ground levels and the quasi-Fermi level splitting.
+        the levels of the atoms and, with electrons, their ground levels with the splitting of every atom, and the
+        charges of the conduction states.
 
         With reach, the states of an atom further than reach (eV) from its neutral level keep the electrons of
         the neutral atom: the deep bands of an insulating atom stay closed, the states near the neutral level of every
@@ -204,14 +205,17 @@ class PotentialResponse(ScaleShiftMACE):
         with the Fermi-Dirac function at an electronic temperature.
 
         With electrons X (cells,), the excited state: X more electrons fill the conduction states of the atoms, those
-        their ground state leaves empty, at their own level delta - gap, gap the quasi-Fermi level splitting. The dual
-        gains gap (X + X_0) - sum_i int x_i over the splitting, x_i the electrons of the conduction states of atom i
-        and X_0 their sum in the ground state, and gap = dE/dX.
+        their ground state leaves empty. The conduction states of an atom are a site of their own after the atoms:
+        their charge is a Gaussian as wide as their element makes it (conduction_extent), and they lie at the level
+        delta - gap of the potential which that Gaussian meets, gap the quasi-Fermi level splitting. In the dual the
+        atoms lose the electrons x_i of their conduction states, the conduction states hold them with A_i = -int x_i
+        over their level, and it gains gap (X + X_0), X_0 the sum of the x_i in the ground state; gap = dE/dX.
         """
         bias, dd_dE, coefficients, d0, amplitudes, band_offset, opening, splitting, background = response
         mask, size, count = space.present, space.size, space.num_moments
         kernel, drive = space.multipole_terms()
-        applied = moment_projection(amplitude_spectrum(amplitudes, space), space).transpose(1, 2).flatten(1)
+        spectrum = amplitude_spectrum(amplitudes, space)
+        applied = moment_projection(spectrum, space).transpose(1, 2).flatten(1)
         orders = torch.tensor(component_orders(space.max_l)[1:], dtype=torch.long, device=mask.device)-1
         dd_dE, d0 = dd_dE[..., orders].transpose(1, 2).flatten(1), d0.transpose(1, 2).flatten(1)
         effective, drive_q, screening = screen_moments(kernel, applied+drive, dd_dE, d0, size)
@@ -225,30 +229,39 @@ class PotentialResponse(ScaleShiftMACE):
         # the ground levels on the energy grids and the electrons of the conduction states, of the excited state
         partition = carriers = None
 
-        def conduction(delta):
-            """Electrons of the conduction states of every atom at the level delta from its neutral level, their
-            density of states there, and the integral of the electrons over the level from the neutral level."""
-            return self.response.conduction(coefficients, delta+origin, opening, partition, origin, splitting, reach,
-                                            thermal)
+        def conduction(delta, states=None):
+            """Electrons of the conduction states of every atom, or of the first states atoms, at the level delta
+            from its neutral level, their density of states there, and the integral of the electrons over the level
+            from the neutral level."""
+            first = slice(states)
+            return self.response.conduction(
+                coefficients[:, first], delta+origin[:, first], opening[:, first], partition[:, first],
+                origin[:, first], None if splitting is None else splitting[:, first], reach, thermal)
 
         def charges_at(delta, gap=None):
             """Charge and density of states of every atom at the level delta from its neutral level: its formal
-            charge and the charge of its states. With gap, of the excited state, and the electrons and density of
-            states of its conduction states at their level delta - gap."""
-            dq, states = self.response.charge(coefficients, delta+origin, opening, background, origin, splitting,
-                                              reach, thermal)
+            charge and the charge of its states. With gap, of every site of the excited state: the atoms, in an
+            excited cell without the electrons of their conduction states, then the conduction states, at their level
+            delta - gap, and the electrons these hold in all."""
+            dq, states = self.response.charge(coefficients, delta[:, :size]+origin, opening, background, origin,
+                                              splitting, reach, thermal)
             if gap is None:
                 return formal+dq, states
-            resting, resting_states, _ = conduction(delta)
-            filled, filled_states, _ = conduction(delta-gap[:, None])
-            return formal+dq+resting-filled, states-resting_states+filled_states, filled, filled_states
+            resting, resting_states, _ = conduction(delta[:, :size])
+            filled, filled_states, _ = conduction(delta[:, size:]-gap[:, None], held.shape[1])
+            return (torch.cat((formal+dq+resting*excited, -filled*held), 1),
+                    torch.cat((states-resting_states*excited, filled_states*held), 1), (filled*held).sum(-1))
 
         def energy_at(delta, gap=None):
-            """Integral of the charge of every atom over its level, from its neutral level to delta. With gap, of the
-            excited state."""
-            energy = formal*delta+self.response.energy(coefficients, delta+origin, origin, opening, background,
+            """Integral of the charge of every atom over its level, from its neutral level to delta. With gap, of
+            every site of the excited state."""
+            level = delta[:, :size]
+            energy = formal*level+self.response.energy(coefficients, level+origin, origin, opening, background,
                                                        splitting, reach, thermal)
-            return energy if gap is None else energy+conduction(delta)[2]-conduction(delta-gap[:, None])[2]
+            if gap is None:
+                return energy
+            return torch.cat((energy+conduction(level)[2]*excited,
+                              -conduction(delta[:, size:]-gap[:, None], held.shape[1])[2]*held), 1)
 
         def dual(p, mu, kp, gap=None):
             delta = (base-kp-mu[:, None])*mask
@@ -262,10 +275,9 @@ class PotentialResponse(ScaleShiftMACE):
                 dq, n = charges_at(delta)
                 return *solve_charges(effective, drive_q, (dq-n*delta)*mask, n*mask, bias, charge, mask), None, \
                     dq*mask, None
-            dq, n, filled, states = charges_at(delta, gap)
-            held = ((filled+states*(delta-gap[:, None]))*mask, states*mask, carriers)
-            return (*solve_charges(effective, drive_q, (dq-n*delta+states*gap[:, None])*mask, n*mask, bias, charge,
-                                   mask, held), dq*mask, (filled*mask).sum(-1))
+            dq, n, filled = charges_at(delta, gap)
+            return (*solve_charges(effective, drive_q, (dq-n*(delta-gap[:, None]*conducting))*mask, n*mask, bias,
+                                   charge, mask, (conducting, carriers)), dq*mask, filled)
 
         def ascend(p, mu, gap=None):
             """Damped Newton steps on the dual from the charges p and mu, and the gap of the excited state."""
@@ -312,24 +324,45 @@ class PotentialResponse(ScaleShiftMACE):
             p, mu, _, _, _ = linearized(torch.zeros_like(mask))
             p, mu, kp, _ = ascend(p, mu)
         charges, mu, gap, level = settled(p, mu, kp)
-        excitation = None
+        sites, excitation, wide = size, None, None
         if electrons is not None:
-            # the conduction states are those the ground state leaves empty; the excited state starts from it
-            partition = level+origin
-            carriers = electrons+(conduction(level)[0]*mask).sum(-1)
-            excitation = level
+            # the conduction states are those the ground state leaves empty, on the atoms of the excited cells; the
+            # excited state starts from the ground state
+            partition, ground = level+origin, level
+            excited = (electrons != 0.)[:, None]
+            held = mask[:, :int((mask.sum(-1)*excited[:, 0]).max())]*excited
+            states = held.shape[1]
+            sites, conducting = size+states, torch.cat((torch.zeros_like(mask), held), 1)
+            resting = conduction(level)[0]*mask*excited
+            carriers = electrons+resting.sum(-1)
+            cross, own, drive_c = space.conduction_states(
+                self.response.conduction_extent(space.attrs[:, :states], self.density_width), held)
+
+            def sited(atoms, added):
+                """The rows of the atoms, (component, atom), with those of the conduction states after the charges."""
+                return torch.cat((atoms[:, :size], added, atoms[:, size:]), 1)
+            kernel = sited(sited(kernel.transpose(1, 2), cross.transpose(1, 2)).transpose(1, 2),
+                           sited(cross, own).transpose(1, 2))
+            drive, applied = sited(drive, drive_c), sited(applied, conduction_projection(spectrum, space))
+            effective, drive_q, screening = screen_moments(kernel, applied+drive, dd_dE, d0, sites)
+            mask, bias = torch.cat((mask, held), 1), torch.cat((bias, bias[:, :states]), 1)
+            drive_q = drive_q*mask
+            base = (bias+drive_q)*mask
             with torch.no_grad():
-                p, mu, kp, gap = ascend(p, mu, torch.zeros_like(mu))
+                p, mu, kp, gap = ascend(torch.cat((p+resting, -resting[:, :states]), 1), mu, torch.zeros_like(mu))
             charges, mu, gap, level = settled(p, mu, kp, gap)
-            excitation = excitation, gap
+            # the splitting of every atom, from its level to that of its conduction states
+            excitation = ground, F.pad((level[:, :states]-level[:, size:]+gap[:, None])*held, (0, size-states))
+            wide = charges[:, size:]
         moments = charges if screening is None else torch.cat((charges, screened_moments(charges, d0, screening)), -1)
         field = applied+drive-(kernel@moments[..., None]).squeeze(-1)
         energy = ((charges*level-energy_at(level, gap)-bias*charges).sum(-1)
-                  + .5*((moments[:, size:]-d0)*field[:, size:]).sum(-1)-(moments*applied).sum(-1))
+                  + .5*((moments[:, sites:]-d0)*field[:, sites:]).sum(-1)-(moments*applied).sum(-1))
         if gap is not None:
             energy = energy+gap*carriers
-        state = torch.cat((moments.reshape(len(mask), count, size).transpose(1, 2), amplitudes), -1)
-        return state, energy, level, excitation
+        atoms = moments if wide is None else torch.cat((moments[:, :size], moments[:, sites:]), 1)
+        state = torch.cat((atoms.reshape(len(atoms), count, size).transpose(1, 2), amplitudes), -1)
+        return state, energy, level[:, :size], excitation, wide
 
     def hybridized(self, chemical, response, level, space, data, ctx, training):
         """Energy that the orbitals of the atoms gain from hybridizing with those of bonded atoms, at the levels of the
@@ -370,10 +403,10 @@ class PotentialResponse(ScaleShiftMACE):
             temperature, thermal = data.get('electronic_temperature'), None
             if temperature is not None and bool((temperature > 0.).any()):
                 thermal = thermal_widths(self.response.dos_width, temperature.reshape(-1, 1).to(space.volume))
-            state, response_energy, level, excitation = self.minimum(
+            state, response_energy, level, excitation, wide = self.minimum(
                 response, space, charge.to(space.volume), reach, thermal,
                 None if electrons is None else electrons.to(space.volume))
-            electrostatic, observed = self.observe(space, state, positions, charge)
+            electrostatic, observed = self.observe(space, state, positions, charge, wide)
             energy = scatter_sum(node_energy, data['batch'], dim=0, dim_size=len(space.counts))
             energy = energy+electrostatic+response_energy
             if self.hybridization is not None:
@@ -461,13 +494,19 @@ class PotentialResponse(ScaleShiftMACE):
             output['replay'] = self.replay.loss(self.replay_head)
         return output
 
-    def observe(self, space, state, positions, charge):
+    def observe(self, space, state, positions, charge, wide=None):
         """Electrostatic energy of a state, and its multipoles, dipole, vacuum potential and raw Fourier density and
-        potential."""
+        potential. With wide, the charges of the conduction states of an excited state, Gaussians of their own widths
+        (FourierSpace.conduction_states)."""
         sigma, count = self.density_width, space.num_moments
         moments = state[..., :count]*state.new_tensor([sigma**l for l in component_orders(space.max_l)])
         density, regular = (space.expand(x) for x in coefficient_contributions(state, space))
         total_charge = state[..., 0].sum(-1)
+        if wide is not None:
+            # they count in the charges of their atoms
+            density = density+space.expand(conduction_density(wide, space))
+            total_charge = total_charge+wide.sum(-1)
+            moments = moments+F.pad(wide[..., None], (0, count-1, 0, space.size-wide.shape[1]))
         # the mean density of a periodic cell, outside its selected modes
         mean = ((space.k2 == 0) & ~space.absolute[:, None])*(total_charge/space.volume)[:, None]
         coarse = density+torch.stack((mean, torch.zeros_like(space.k2)), -1)
@@ -489,7 +528,7 @@ class PotentialResponse(ScaleShiftMACE):
         return electrostatic, {
             'density_coefficients': space.unpack(upstream_basis(moments, space.max_l)),
             'dipole': dipole,
-            'vacuum_potential': space.vacuum_level(state, self.response.num_sources),
+            'vacuum_potential': space.vacuum_level(state, self.response.num_sources, wide),
             'fourier_density': coarse/smooth[..., None]*space.ngrid,
             'fourier_potential': torch.view_as_real(potential)*space.ngrid,
         }

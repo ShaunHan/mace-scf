@@ -101,7 +101,7 @@ def isolated_coulomb(space, positions, pbc):
     centre = (atoms*space.present[..., None]).sum(1)/space.present.sum(-1, keepdim=True)
     offset = atoms-centre[:, None]
     offset = offset-torch.where(space.wire[:, None, None], (offset@axis[..., None])*axis[:, None, :], 0.)
-    spread = 2*(torch.linalg.vector_norm(offset, dim=-1)*space.present).amax(-1)+2*space.width*math.sqrt(2*ISOLATED_TAIL)
+    spread = 2*(torch.linalg.vector_norm(offset, dim=-1)*space.present).amax(-1)+2*space.widest*math.sqrt(2*ISOLATED_TAIL)
     short = (space.isolated | space.wire) & (spread > radius)
     if bool(short.any()):
         i = int(torch.nonzero(short)[0])
@@ -150,6 +150,9 @@ class FourierSpace:
         self.present = positions.new_zeros((len(self.counts), self.size))
         self.present[self.batch, self.slot] = 1.
         self.width = model.density_width
+        # the widest charges of a cell: the conduction states of an excited state are up to twice as wide
+        excited = data.get('excited_electrons')
+        self.widest = self.width*(1. if excited is None else 1.+(excited.reshape(-1) != 0.).to(self.volume))
         # the mean potential of a periodic cell is zero; that of an isolated system follows its charges and the
         # local potentials of its atoms
         active = self.mask & ((self.k2 > 0) | self.absolute[:, None])
@@ -276,9 +279,10 @@ class FourierSpace:
                 torch.exp(-.5*sigma**2*k2)*(form*cosine).sum(0)).sum()
         self.counter_energy = energy+.5*self.slab_factor*self.counter_moment.square()-self.field*self.counter_moment
 
-    def vacuum_level(self, state, num_sources):
+    def vacuum_level(self, state, num_sources, wide=None):
         """Vacuum potential of the charges above the slab, without the applied field: -(K/2V) times the second
-        moment of the planar charge density from the dipole correction plane, in closed form."""
+        moment of the planar charge density from the dipole correction plane, in closed form. With wide, the charges
+        of the conduction states (conduction_states) too."""
         L, V, sigma = self.length, self.volume, self.width
         u = (self.zn+.5*L[:, None]).remainder(L[:, None])*self.present
         width, length = torch.full_like(u, sigma), L[:, None]
@@ -299,6 +303,10 @@ class FourierSpace:
                 m2 = m2+((-1)**l*integral*planar[..., l*l:(l+1)**2].sum(-1)*self.present).sum(-1)
         u_cc = (((self.counter_center-self.origin)*self.normal).sum(-1)+.5*L).remainder(L)
         m2 = m2+self.counter_charge*window_moments(u_cc, self.counter_width, L)[2]
+        if wide is not None:
+            states = wide.shape[1]
+            mass, _, second, _ = window_moments(u[:, :states], torch.sqrt(sigma**2+self.conduction_extent), length)
+            m2 = m2+(wide*(second-sigma**2*mass)).sum(-1)
         amplitudes = state[..., self.num_moments:self.num_moments+num_sources].sum((-1, -2))
         top = -FIELD_CONSTANT/(2*V)*m2-amplitudes*(2*math.pi)**1.5*sigma**3/V+self.vacuum_reference
         return top*self.slab
@@ -320,6 +328,25 @@ class FourierSpace:
             drive = moment_projection(self.counter_coulomb, self)+F.pad(linear, (0, self.num_moments-linear.shape[-1]))
             self.drive = (drive*self.present[..., None]).transpose(1, 2).flatten(1)
         return self.hessian, self.drive
+
+    def conduction_states(self, extent, mask):
+        """Gives the first atoms of every graph conduction states (mask, (graphs, states)): sites of their own, whose
+        charges are Gaussians of squared width extent (A^2) above that of the other charges. Returns the rows of
+        their charges in the Hessian of the electrostatic energy, with the multipole coefficients (component, atom)
+        and with each other, and their drive by the counter charge and the field."""
+        states = mask.shape[1]
+        self.conduction_extent = extent*mask
+        self.conduction_form = torch.exp(-.5*self.k.square().sum(-1, keepdim=True)*extent[:, None, :]) \
+            * self.selected_mask[..., None]*mask[:, None, :]
+        modes, weight, dipole = moment_modes(self)
+        form = self.conduction_form[:, :self.half_count]
+        wide = modes[..., :states]*torch.cat((form, form), 1)
+        slab = self.slab_factor[:, None, None]*dipole[:, None, :states]*mask[:, None, :]
+        present = self.present[:, None, :].expand(-1, self.num_moments, -1).flatten(1)
+        cross = (modes.transpose(1, 2)@(weight*wide)+slab*dipole[..., None])*present[..., None]
+        own = wide.transpose(1, 2)@(weight*wide)+slab*dipole[:, :states, None]*mask[..., None]
+        slope = self.field-self.slab_factor*self.counter_moment
+        return cross, own, conduction_projection(self.counter_coulomb, self)+slope[:, None]*self.zn[:, :states]*mask
 
 
 def coefficient_kernels(space, source_volume):
@@ -380,8 +407,24 @@ def moment_projection(total, space):
     return sampled*space.k.new_tensor([(-space.width)**l for l in component_orders(space.max_l)])
 
 
-def moment_kernels(space):
-    """Hessian of the electrostatic energy in the multipole coefficients, rows and columns (component, atom)."""
+def conduction_projection(total, space):
+    """Energy per charge of the conduction states (conduction_states) of the potential modes total."""
+    form = space.smooth[..., None]*space.conduction_form
+    states = form.shape[-1]
+    return ((space.co[..., :states]*total[..., 0, None]-space.si[..., :states]*total[..., 1, None])*form).sum(1)
+
+
+def conduction_density(charges, space):
+    """Density modes of the charges of the conduction states (conduction_states), as (real, imag)."""
+    form = space.smooth[..., None]*space.conduction_form/space.volume[:, None, None]
+    states = form.shape[-1]
+    return torch.cat(((space.co[..., :states]*form)@charges[..., None],
+                      -(space.si[..., :states]*form)@charges[..., None]), -1)
+
+
+def moment_modes(space):
+    """Modes of the multipole coefficients, columns (component, atom), over half of the wave vectors, their weights in
+    the electrostatic energy, and the dipoles of the coefficients normal to a slab."""
     half, count, size = space.half_count, space.num_moments, space.size
     re, im = phase_factors(space.max_l, -1., space.k)
     scales = space.k.new_tensor([space.width**l for l in component_orders(space.max_l)])
@@ -390,13 +433,19 @@ def moment_kernels(space):
     modes = torch.cat((shape*(re[:, None]*co+im[:, None]*si), shape*(im[:, None]*co-re[:, None]*si)), 1).flatten(2)
     weight = (2*space.half_mask*space.smooth[:, :half].square()*-space.poisson[:, :half]
               / space.volume[:, None])
-    matrix = modes.transpose(1, 2)@(torch.cat((weight, weight), 1)[..., None]*modes)
     dipole = [space.zn[:, None, :]]
     if space.max_l > 0:
         dipole.append((space.width*space.normal)[..., None].expand(-1, -1, size))
     dipole = F.pad(torch.cat(dipole, 1), (0, 0, 0, count-min(count, 4))).flatten(1)
+    return modes, torch.cat((weight, weight), 1)[..., None], dipole
+
+
+def moment_kernels(space):
+    """Hessian of the electrostatic energy in the multipole coefficients, rows and columns (component, atom)."""
+    modes, weight, dipole = moment_modes(space)
+    matrix = modes.transpose(1, 2)@(weight*modes)
     matrix = matrix+space.slab_factor[:, None, None]*dipole[..., None]*dipole[:, None, :]
-    present = space.present[:, None, :].expand(-1, count, -1).flatten(1)
+    present = space.present[:, None, :].expand(-1, space.num_moments, -1).flatten(1)
     return matrix*present[..., None]*present[:, None, :]
 
 
