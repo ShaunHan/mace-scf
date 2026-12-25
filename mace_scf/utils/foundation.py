@@ -58,6 +58,9 @@ def build_potential_response(args, model_config, train_loader, atomic_energies):
         hybridization=args.hybridization,
         bloch_length=args.bloch_length,
     ).to(args.device)
+    # how frames of many atoms are solved, in training and in the saved model
+    model.newton_linear_solver = getattr(args, 'newton_linear_solver', 'direct')
+    model.hybridization_solver = getattr(args, 'hybridization_solver', 'dense')
     if foundation is not None:
         adopt_foundation(model, foundation)
     if args.enable_cueq:

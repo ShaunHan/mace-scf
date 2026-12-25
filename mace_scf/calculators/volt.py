@@ -24,6 +24,10 @@ class MACEVoltCalculator(Calculator):
     electrons above that of the valence states; fermi_level, -dE/dQ at fixed excited electrons, lies between them.
     The band gap and the DOS of an excited state are those of its ground state, and its band edges are NaN: they have
     no Fermi level of the ground state to lie at.
+
+    newton_linear_solver ('direct' or 'iterative') and hybridization_solver ('dense' or 'sparse') choose how the model
+    solves a frame, in place of what it was saved with: 'iterative' and 'sparse' are for frames of many atoms
+    (PotentialResponse.newton_linear_solver and hybridization_solver), with the same results to a set tolerance.
     """
 
     implemented_properties = ['energy', 'free_energy', 'forces', 'dipole', 'charges', 'fermi_level',
@@ -33,7 +37,8 @@ class MACEVoltCalculator(Calculator):
 
     def __init__(self, model_path, device='cuda', default_dtype='float64', constant_potential=False,
                  enable_cueq=False, return_band_properties=False, insulating_atom_charge_constraint=False,
-                 insulating_level_range=INSULATING_LEVEL_RANGE, info_keys=None, **kwargs):
+                 insulating_level_range=INSULATING_LEVEL_RANGE, info_keys=None, newton_linear_solver=None,
+                 hybridization_solver=None, **kwargs):
         Calculator.__init__(self, **kwargs)
         torch_tools.set_default_dtype(default_dtype)
         self.device = torch_tools.init_device(device)
@@ -42,6 +47,12 @@ class MACEVoltCalculator(Calculator):
             from mace_scf.utils.foundation import accelerate_backbone
             accelerate_backbone(self.model, self.device)
         self.model.counter_charge_overlap = not constant_potential
+        for name, value, choices in (('newton_linear_solver', newton_linear_solver, ('direct', 'iterative')),
+                                     ('hybridization_solver', hybridization_solver, ('dense', 'sparse'))):
+            if value is not None:
+                if value not in choices:
+                    raise ValueError(f'{name} is one of {choices}, not {value}')
+                setattr(self.model, name, value)
         self.model.eval().requires_grad_(False)
         self.constant_potential = constant_potential
         self.return_band_properties = bool(return_band_properties)

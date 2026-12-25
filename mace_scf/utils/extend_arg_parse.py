@@ -79,6 +79,13 @@ def extended_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hybridization", type=strict_str2bool, default=False)
     # it samples every periodic cell as a crystal at least this wide (A); molecules take the Gamma point
     parser.add_argument("--bloch_length", type=float, default=16.0)
+    # frames of many atoms (PotentialResponse.newton_linear_solver and hybridization_solver): 'iterative' solves the
+    # linear equations of each Newton step of the minimum by conjugate gradients, without the matrix of the charges,
+    # and 'sparse' sums the states of the orbital term from the sets of bonded atoms, the large ones without a
+    # diagonalization. Both give the minimum and the energy of 'direct' and 'dense' to a set tolerance, at a cost
+    # that grows more slowly than the cube of the atoms of a frame; either can be set on a trained model too
+    parser.add_argument("--newton_linear_solver", type=str, default="direct", choices=["direct", "iterative"])
+    parser.add_argument("--hybridization_solver", type=str, default="dense", choices=["dense", "sparse"])
     parser.add_argument("--atomic_formal_charges", type=str, default="{}")
     parser.add_argument(
         "--formal_charges_from_data", action="store_true", default=False

@@ -6,10 +6,14 @@ from e3nn import o3
 from graph_longrange.utils import FIELD_CONSTANT
 from torch.nn import functional as F
 
+from .fourier_mesh import FourierMesh
+
 # Gaussian tails below exp(-TAIL) are dropped from the sums of the counter charge
 TAIL = 36.
 # the charges of an isolated system reach their Gaussian tails at exp(-ISOLATED_TAIL) of the peak from their atoms
 ISOLATED_TAIL = 9.
+# cosines and sines (graphs x plane waves x atoms) from which a FourierSpace with mesh 'auto' takes a mesh
+TABLE_SIZE = 2**25
 # form factors of the neutral atoms, P_Z(k)/K on a uniform grid in k (1/A)
 FORM_FACTOR_SPACING, FORM_FACTOR_MAXIMUM = .01, 40.
 FORM_FACTOR_GRID = np.arange(0., FORM_FACTOR_MAXIMUM+.5*FORM_FACTOR_SPACING, FORM_FACTOR_SPACING)
@@ -126,7 +130,7 @@ class FourierSpace:
     """Fourier space of a batch of bulk cells, slabs, wires, molecules and clusters: its kernels, counter charge sheet
     and boundary terms, with the atoms packed as (graphs, atoms)."""
 
-    def __init__(self, model, data, positions):
+    def __init__(self, model, data, positions, mesh=False):
         self.cell = data['cell'].reshape(-1, 3, 3)
         self.volume = torch.linalg.det(self.cell).abs()
         pbc = data['pbc'].reshape(-1, 3).bool()
@@ -199,9 +203,23 @@ class FourierSpace:
         self.max_l, self.completion_max_l = model.max_l, model.completion_max_l
         self.num_moments = (self.max_l+1)**2
         self.k, k2 = selected(self.wave), selected(self.k2)
-        phase = torch.einsum('gkc,gnc->gkn', self.k, self.pack(positions))
-        self.co = phase.cos()*self.present[:, None, :]*self.selected_mask[..., None]
-        self.si = phase.sin()*self.present[:, None, :]*self.selected_mask[..., None]
+        self.packed = self.pack(positions)
+        # the cosines and sines of every atom at every plane wave, or with mesh a mesh that gives their sums
+        # (FourierMesh, to_modes and to_atoms); with mesh 'auto', a mesh when the cosines and sines are many
+        self.mesh = self.solver_mesh = self.co = self.si = None
+        if mesh == 'auto':
+            mesh = len(self.counts)*self.selected_mask.shape[1]*self.size > TABLE_SIZE
+        if mesh:
+            width, solver_width, oversampling = (getattr(model, name, None) for name in (
+                'mesh_width', 'mesh_solver_width', 'mesh_oversampling'))
+            self.mesh = self.solver_mesh = FourierMesh(self, positions, width, oversampling)
+            # the linear solves of the iterative minimum take a narrower window, at positions held
+            if solver_width is not None and int(solver_width) < self.mesh.width:
+                self.solver_mesh = FourierMesh(self, positions.detach(), solver_width, oversampling)
+        else:
+            phase = torch.einsum('gkc,gnc->gkn', self.k, self.pack(positions))
+            self.co = phase.cos()*self.present[:, None, :]*self.selected_mask[..., None]
+            self.si = phase.sin()*self.present[:, None, :]*self.selected_mask[..., None]
         self.smooth = torch.exp(-.5*self.width**2*k2)*self.selected_mask
         self.harmonics = solid_harmonics(max(self.max_l, self.completion_max_l, 1), self.k)
         inside = self.selected_mask[..., None]
@@ -218,6 +236,26 @@ class FourierSpace:
 
     def unpack(self, values):
         return values[self.batch, self.slot]
+
+    def to_modes(self, values, detach=False, solver=False):
+        """sum_i v_i cos(k.r_i) and sum_i v_i sin(k.r_i) at the selected plane waves, for the values (graphs, atoms,
+        channels) of the atoms. With detach, at positions held: no derivative by them. With solver, on the mesh of the
+        linear solves, at positions held."""
+        if self.mesh is not None:
+            return (self.solver_mesh if solver else self.mesh).to_modes(values, detach)
+        if detach or solver:
+            return torch.bmm(self.co.detach(), values), torch.bmm(self.si.detach(), values)
+        return torch.bmm(self.co, values), torch.bmm(self.si, values)
+
+    def to_atoms(self, cosine, sine, detach=False, solver=False):
+        """sum_k cos(k.r_i) a_k + sin(k.r_i) b_k at every atom, for the values a = cosine and b = sine (graphs, waves,
+        channels) of the selected plane waves. With detach or solver, as to_modes."""
+        if self.mesh is not None:
+            return (self.solver_mesh if solver else self.mesh).to_atoms(cosine, sine, detach)
+        if detach or solver:
+            return (torch.bmm(self.co.detach().transpose(1, 2), cosine)
+                    + torch.bmm(self.si.detach().transpose(1, 2), sine))
+        return torch.bmm(self.co.transpose(1, 2), cosine)+torch.bmm(self.si.transpose(1, 2), sine)
 
     def ramp(self, field, width=None):
         """Fourier coefficients of the sawtooth of a normal field, smoothed to width, its jump at the plane."""
@@ -320,6 +358,11 @@ class FourierSpace:
         """Hessian of the multipoles and their drive by the counter charge and the field, (component, atom)."""
         if not hasattr(self, 'hessian'):
             self.hessian = moment_kernels(self)
+        return self.hessian, self.multipole_drive()
+
+    def multipole_drive(self):
+        """Drive of the multipoles by the counter charge and the field, (component, atom)."""
+        if not hasattr(self, 'drive'):
             slope = self.field-self.slab_factor*self.counter_moment
             linear = (slope[:, None]*self.zn)[..., None]
             if self.max_l > 0:
@@ -327,7 +370,7 @@ class FourierSpace:
                 linear = torch.cat((linear, normal[:, None, :].expand(-1, self.size, -1)), -1)
             drive = moment_projection(self.counter_coulomb, self)+F.pad(linear, (0, self.num_moments-linear.shape[-1]))
             self.drive = (drive*self.present[..., None]).transpose(1, 2).flatten(1)
-        return self.hessian, self.drive
+        return self.drive
 
     def conduction_states(self, extent, mask):
         """Gives the first atoms of every graph conduction states (mask, (graphs, states)): sites of their own, whose
@@ -347,6 +390,23 @@ class FourierSpace:
         own = wide.transpose(1, 2)@(weight*wide)+slab*dipole[:, :states, None]*mask[..., None]
         slope = self.field-self.slab_factor*self.counter_moment
         return cross, own, conduction_projection(self.counter_coulomb, self)+slope[:, None]*self.zn[:, :states]*mask
+
+
+    def conduction_sites(self, extent, mask, elements):
+        """Gives the first atoms of every graph conduction states as conduction_states does, without the rows of their
+        charges in the Hessian (iterative minimum): returns their drive by the counter charge and the field. elements
+        is the squared width above that of the other charges of every element, extent that of every atom."""
+        states = mask.shape[1]
+        self.conduction_extent = extent*mask
+        self.conduction_mask = mask
+        k2 = self.k.square().sum(-1, keepdim=True)
+        if self.mesh is None:
+            self.conduction_form = torch.exp(-.5*k2*extent[:, None, :])*self.selected_mask[..., None]*mask[:, None, :]
+        else:
+            # one form factor for every element, which the mesh takes as a channel, in place of one for every atom
+            self.conduction_form = torch.exp(-.5*k2*elements)*self.selected_mask[..., None]
+        slope = self.field-self.slab_factor*self.counter_moment
+        return conduction_projection(self.counter_coulomb, self)+slope[:, None]*self.zn[:, :states]*mask
 
 
 def coefficient_kernels(space, source_volume):
@@ -370,7 +430,7 @@ def coefficient_kernels(space, source_volume):
 
 def coefficient_contributions(state, space):
     """Density modes of the multipoles and potential modes of the local amplitudes, as (real, imag)."""
-    cosine, sine = torch.bmm(space.co, state), torch.bmm(space.si, state)
+    cosine, sine = space.to_modes(state)
     kr, ki = space.kernels
     real = kr*cosine+ki*sine
     imag = ki*cosine-kr*sine
@@ -382,13 +442,13 @@ def coefficient_contributions(state, space):
 def amplitude_spectrum(amplitudes, space):
     """Potential modes of the local amplitudes, as (real, imag)."""
     kr, ki = (kernel[..., space.num_moments:] for kernel in space.kernels)
-    cosine, sine = torch.bmm(space.co, amplitudes), torch.bmm(space.si, amplitudes)
+    cosine, sine = space.to_modes(amplitudes)
     return torch.stack(((kr*cosine+ki*sine).sum(-1), (ki*cosine-kr*sine).sum(-1)), -1)
 
 
 def point_modes(values, space):
     """Fourier modes sum_i v_i exp(-ik.r_i) / V of values (graphs, atoms) on the atoms, as (real, imag)."""
-    cosine, sine = torch.bmm(space.co, values[..., None]), torch.bmm(space.si, values[..., None])
+    cosine, sine = space.to_modes(values[..., None])
     modes = space.expand(torch.cat((cosine, -sine), -1))
     # the mean of a periodic cell, outside its selected modes
     total = torch.stack((((space.k2 == 0) & ~space.absolute[:, None])*values.sum(-1, keepdim=True),
@@ -403,12 +463,14 @@ def moment_projection(total, space):
     shape = space.smooth[..., None]*space.harmonics[..., :count]
     a, b = shape*re, -shape*im
     vr, vi = total[..., 0, None], total[..., 1, None]
-    sampled = torch.bmm(space.co.transpose(1, 2), vr*a+vi*b)+torch.bmm(space.si.transpose(1, 2), vr*b-vi*a)
+    sampled = space.to_atoms(vr*a+vi*b, vr*b-vi*a)
     return sampled*space.k.new_tensor([(-space.width)**l for l in component_orders(space.max_l)])
 
 
 def conduction_projection(total, space):
     """Energy per charge of the conduction states (conduction_states) of the potential modes total."""
+    if space.mesh is not None:
+        return conduction_samples(total[..., 0, None], total[..., 1, None], space).squeeze(-1)
     form = space.smooth[..., None]*space.conduction_form
     states = form.shape[-1]
     return ((space.co[..., :states]*total[..., 0, None]-space.si[..., :states]*total[..., 1, None])*form).sum(1)
@@ -416,10 +478,47 @@ def conduction_projection(total, space):
 
 def conduction_density(charges, space):
     """Density modes of the charges of the conduction states (conduction_states), as (real, imag)."""
+    if space.mesh is not None:
+        return torch.cat(conduction_modes(charges[..., None], space), -1)
     form = space.smooth[..., None]*space.conduction_form/space.volume[:, None, None]
     states = form.shape[-1]
     return torch.cat(((space.co[..., :states]*form)@charges[..., None],
                       -(space.si[..., :states]*form)@charges[..., None]), -1)
+
+
+def conduction_modes(charges, space, detach=False, solver=False):
+    """Density modes (real, imag), each (graphs, waves, columns), of columns of charges (graphs, states, columns) of the
+    conduction states (conduction_sites). With detach, at positions and widths held; with solver, on the mesh of the
+    linear solves."""
+    form = space.smooth[..., None]*space.conduction_form/space.volume[:, None, None]
+    form = form.detach() if detach or solver else form
+    states, columns = charges.shape[1:]
+    if space.mesh is None:
+        co, si = space.co[..., :states], space.si[..., :states]
+        co, si = (co.detach(), si.detach()) if detach or solver else (co, si)
+        return (co*form)@charges, -(si*form)@charges
+    # the charges of every element are a channel of the mesh
+    values = (charges[:, :, None, :]*space.attrs[:, :states, :, None]*space.conduction_mask[..., None, None]).flatten(2)
+    cosine, sine = space.to_modes(F.pad(values, (0, 0, 0, space.size-states)), detach, solver)
+    form = form[..., None]
+    return ((cosine.unflatten(-1, (-1, columns))*form).sum(2), -(sine.unflatten(-1, (-1, columns))*form).sum(2))
+
+
+def conduction_samples(real, imag, space, detach=False, solver=False):
+    """Energy per charge (graphs, states, columns) of the conduction states (conduction_sites) of columns of potential
+    modes real and imag (graphs, waves, columns). With detach and solver as conduction_modes."""
+    form = space.smooth[..., None]*space.conduction_form
+    form = form.detach() if detach or solver else form
+    if space.mesh is None:
+        states = form.shape[-1]
+        co, si = space.co[..., :states], space.si[..., :states]
+        co, si = (co.detach(), si.detach()) if detach or solver else (co, si)
+        return (co*form).transpose(1, 2)@real-(si*form).transpose(1, 2)@imag
+    states, columns = space.conduction_mask.shape[1], real.shape[-1]
+    sampled = space.to_atoms((form[..., None]*real[:, :, None, :]).flatten(2),
+                             (-form[..., None]*imag[:, :, None, :]).flatten(2), detach, solver)
+    sampled = sampled[:, :states].unflatten(-1, (-1, columns))
+    return (sampled*space.attrs[:, :states, :, None]).sum(2)*space.conduction_mask[..., None]
 
 
 def moment_modes(space):

@@ -18,6 +18,7 @@ from .fourier_space import (FORM_FACTOR_GRID, FourierSpace, amplitude_spectrum, 
                             component_orders, conduction_density, conduction_projection, moment_projection,
                             point_modes, upstream_basis)
 from .hybridization import BLOCH_LENGTH, Hybridization
+from .iterative import minimum as iterative_minimum
 
 # most electrons (e) between a band edge and the Fermi level of a cell, half a state
 BAND_EDGE_ELECTRONS = 1.
@@ -94,6 +95,23 @@ class PotentialResponse(ScaleShiftMACE):
     as wide as their elements make them."""
 
     newton_steps, newton_tolerance = 200, 1.e-6
+    # how the linear equations of the Newton steps of the minimum are solved. 'direct': by factorizing the matrix of
+    # the charges, whose cost grows with the cube of the atoms of a frame. 'iterative': by conjugate gradients on the
+    # charges and multipoles (iterative.minimum), without a matrix, whose cost grows with the atoms: the same minimum
+    # to the tolerance of the Newton steps, for frames of many atoms
+    newton_linear_solver = 'direct'
+    # how the orbital term sums the energies of its states. 'dense': by diagonalizing the matrix of all orbitals of a
+    # frame, whose cost grows with the cube of its atoms. 'sparse': from the sets of bonded atoms of a frame, each on
+    # its own, the large ones without a diagonalization (Hybridization.spectral_sums): the same sum, to the tolerance
+    # of sparse_spectrum, for frames of many atoms
+    hybridization_solver = 'dense'
+    # the structure factors of the iterative solver: 'tables' of the cosines and sines of every atom at every plane
+    # wave, a 'mesh' with fast Fourier transforms (FourierMesh), whose cost grows with the atoms and the volume and
+    # not with their product, or 'auto', a mesh for the frames whose tables are large
+    structure_factors = 'auto'
+    # mesh points along each axis that carry an atom, for the energy and for the linear solves, and mesh points per
+    # plane wave along each axis (FourierMesh)
+    mesh_width, mesh_solver_width, mesh_oversampling = 10, 6, 2.
 
     def __init__(self, density_width=1.5, kspace_cutoff_factor=1., fermi_level_offset=0.,
                  short_range_potential=True, energy_range=ENERGY_RANGE, smearing_width=RESOLUTION,
@@ -372,7 +390,7 @@ class PotentialResponse(ScaleShiftMACE):
             coefficients, self.response.places(level+self.response.origin(bias, band_offset), opening), splitting)
         w = self.response.dos_width
         return self.hybridization(chemical, space.attrs, space, data['edge_index'], ctx.vectors, ctx.lengths,
-                                  data['unit_shifts'], band, place, w, training)
+                                  data['unit_shifts'], band, place, w, training, self.hybridization_solver)
 
     def forward(self, data, training=False, compute_force=True, compute_virials=False, compute_stress=False,
                 return_band_properties=False, dos=False, insulating_atom_charge_constraint=False,
@@ -395,7 +413,11 @@ class PotentialResponse(ScaleShiftMACE):
             ctx = prepare_graph(data)
             positions = ctx.positions
             node_energy, scalars, vectors = self.backbone(data, ctx)
-            space = FourierSpace(self, data, positions)
+            iterative = self.newton_linear_solver == 'iterative'
+            if not iterative and self.newton_linear_solver != 'direct':
+                raise ValueError(f'newton_linear_solver is direct or iterative, not {self.newton_linear_solver}')
+            space = FourierSpace(self, data, positions, mesh=iterative and {
+                'auto': 'auto', 'mesh': True, 'tables': False}[self.structure_factors])
             chemical, vector = self.response.features(space.pack(scalars), space.pack(vectors))
             response = self.response(chemical, vector, space.attrs, space.present)
             reach = insulating_level_range if insulating_atom_charge_constraint else None
@@ -403,9 +425,11 @@ class PotentialResponse(ScaleShiftMACE):
             temperature, thermal = data.get('electronic_temperature'), None
             if temperature is not None and bool((temperature > 0.).any()):
                 thermal = thermal_widths(self.response.dos_width, temperature.reshape(-1, 1).to(space.volume))
-            state, response_energy, level, excitation, wide = self.minimum(
-                response, space, charge.to(space.volume), reach, thermal,
-                None if electrons is None else electrons.to(space.volume))
+            state, response_energy, level, excitation, wide = (
+                (lambda *args: iterative_minimum(self, *args, training=training,
+                                                 consumed=self.hybridization is not None)) if iterative
+                else self.minimum)(response, space, charge.to(space.volume), reach, thermal,
+                                   None if electrons is None else electrons.to(space.volume))
             electrostatic, observed = self.observe(space, state, positions, charge, wide)
             energy = scatter_sum(node_energy, data['batch'], dim=0, dim_size=len(space.counts))
             energy = energy+electrostatic+response_energy
