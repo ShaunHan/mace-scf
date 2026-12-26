@@ -13,6 +13,7 @@ heads:
       fourier_proto_potential: vasp_proto_phi_fftn_shifted
       total_charge: total_charge
       excited_electrons: excited_electrons
+      quasi_fermi_level_splitting: vasp_quasi_fermi_level_splitting
 seed: 7777
 device: cuda
 enable_cueq: true
@@ -60,6 +61,7 @@ train_schedule:
     products_lr: 0.0
     loss:
       energy_per_atom: 100.0
+      quasi_fermi_level_splitting: 100.0
       forces: 500.0
       fourier_density:
         weight: 10.0
@@ -77,6 +79,7 @@ train_schedule:
     lr: 0.001
     loss:
       energy_per_atom: 100.0
+      quasi_fermi_level_splitting: 100.0
       forces: 500.0
       fourier_density:
         weight: 10.0
@@ -94,6 +97,7 @@ train_schedule:
     lr: 0.001
     loss:
       energy_per_atom: 1000.0
+      quasi_fermi_level_splitting: 1000.0
       forces: 500.0
       fourier_density:
         weight: 100.0
@@ -115,6 +119,7 @@ train_schedule:
     products_lr: 0.0001
     loss:
       energy_per_atom: 1000.0
+      quasi_fermi_level_splitting: 1000.0
       forces: 500.0
       fourier_density:
         weight: 100.0
@@ -136,6 +141,7 @@ train_schedule:
     products_lr: 0.00005
     loss:
       energy_per_atom: 1000.0
+      quasi_fermi_level_splitting: 1000.0
       forces: 500.0
       fourier_density:
         weight: 100.0
@@ -157,6 +163,7 @@ train_schedule:
     products_lr: 0.00001
     loss:
       energy_per_atom: 1000.0
+      quasi_fermi_level_splitting: 1000.0
       forces: 500.0
       fourier_density:
         weight: 100.0

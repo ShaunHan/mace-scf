@@ -88,6 +88,8 @@ VOLT_KEYS = (
     "counter_charge_width",
     "counter_charge_fraction",
     "excited_electrons",
+    "quasi_fermi_level_splitting",
+    "quasi_fermi_level_splitting_weight",
     "electronic_temperature",
 )
 
@@ -126,6 +128,9 @@ class ExtAtomicData(AtomicData):
     counter_charge_width: torch.Tensor
     counter_charge_fraction: torch.Tensor
     excited_electrons: torch.Tensor  # electrons promoted to the states the ground state leaves empty
+    # dE/dX of DFT (eV) of an excited frame: the quasi-Fermi level of its conduction bands above that of its valence bands
+    quasi_fermi_level_splitting: torch.Tensor
+    quasi_fermi_level_splitting_weight: torch.Tensor
     electronic_temperature: torch.Tensor  # K, of the Fermi-Dirac filling of the states: a setting, not a label
 
     def __init__(
@@ -407,6 +412,8 @@ class ExtAtomicData(AtomicData):
             counter_charge_width=label("counter_charge_width", 0.0),
             counter_charge_fraction=label("counter_charge_fraction", 0.0),
             excited_electrons=label("excited_electrons", 0.0),
+            quasi_fermi_level_splitting=label("quasi_fermi_level_splitting", 0.0),
+            quasi_fermi_level_splitting_weight=weight("quasi_fermi_level_splitting"),
             electronic_temperature=label("electronic_temperature", 0.0),
         )
         return cls(

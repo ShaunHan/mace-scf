@@ -397,6 +397,16 @@ class AdamWWithRates(torch.optim.AdamW):
         super().__init__(params, **options)
         self.rates = dict(rates)
 
+    def load_state_dict(self, state_dict):
+        """The state of a checkpoint. A state saved for other parameters than the model has now, as that of a model
+        before it had an excitation opening, is left out: the optimizer starts afresh from the weights of the
+        checkpoint."""
+        try:
+            super().load_state_dict(state_dict)
+        except ValueError as error:
+            logging.warning(f'The optimizer state of the checkpoint does not fit the parameters of the model ({error}):'
+                            ' the optimizer starts afresh')
+
     def step(self, closure=None):
         groups, split = self.param_groups, []
         for group in groups:

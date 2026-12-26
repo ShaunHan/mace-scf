@@ -27,10 +27,12 @@ class Kernel:
     """Hessian K of the electrostatic energy in the charges of the atoms, the charges of the first states atoms'
     conduction states (FourierSpace.conduction_sites) and the multipole coefficients of order l >= 1, rows (component,
     atom) as in FourierSpace.multipole_terms with the conduction states after the charges. K m is two transforms
-    between the atoms and the plane waves, and the dipole of a slab."""
+    between the atoms and the plane waves, and the dipole of a slab. With growth (graphs, states), K has the band
+    opening that grows with the carriers of every atom, the charge of its states less that of its conduction states:
+    growth/2 times the carriers, on the one and against the other (PotentialResponse.minimum)."""
 
-    def __init__(self, space, states=0):
-        self.space, self.states = space, states
+    def __init__(self, space, states=0, growth=None):
+        self.space, self.states, self.growth = space, states, growth
         size, count = space.size, space.num_moments
         re, im = phase_factors(space.max_l, -1., space.k)
         shape = space.smooth[..., None]*space.harmonics[..., :count]
@@ -79,15 +81,21 @@ class Kernel:
             parts.append(conduction_samples(real, imag, space, detach, solver))
         parts.append(sampled[:, :, 1:].transpose(1, 2).flatten(1, 2))
         dipole = (self.dipole.detach() if detach or solver else self.dipole)[..., None]
-        slab = space.slab_factor[:, None, None]*dipole*(dipole*m).sum(1, keepdim=True)
-        return (torch.cat(parts, 1)+slab)*self.present[..., None]
+        product = torch.cat(parts, 1)+space.slab_factor[:, None, None]*dipole*(dipole*m).sum(1, keepdim=True)
+        if self.growth is not None:
+            half = .5*(self.growth.detach() if detach or solver else self.growth)[..., None]
+            wider = half*(m[:, :states]-m[:, size:size+states])
+            product = product+torch.cat((F.pad(wider, (0, 0, 0, size-states)),
+                                         F.pad(-wider, (0, 0, 0, self.rows-size-states))), 1)
+        return product*self.present[..., None]
 
 
 class LowModes:
     """Preconditioner of 1 + D K D, D^2 the slopes of the responses: the exact inverse of 1 + D K' D, K' the part of K
     of the plane waves of largest weight, the long waves, and of the dipole of a slab. These are the part of K that
     grows with the size of a frame; with K' = Z^T Z, Z a row for every such wave, the inverse is
-    1 - D Z^T (1 + Z D^2 Z^T)^-1 Z D, positive for any slopes."""
+    1 - D Z^T (1 + Z D^2 Z^T)^-1 Z D, positive for any slopes. The diagonal L of the growth of the band openings
+    (Kernel.growth) is inverted with it: 1 + D (K' + L) D = W (1 + D' K' D') W, W^2 = 1 + D^2 L and D' = D / W."""
 
     def __init__(self, space, kernel, modes=PRECONDITIONER_MODES, size=PRECONDITIONER_SIZE):
         states, count, half = kernel.states, space.num_moments, space.half_count
@@ -117,21 +125,33 @@ class LowModes:
         parts.append(waves[:, :, 1:].flatten(2))
         table = torch.cat(parts, -1)*torch.cat((weight, weight), 1).sqrt()[..., None]
         self.table = torch.cat((table, (space.slab_factor.sqrt()[:, None]*kernel.dipole.detach())[:, None]), 1)
-        self.slopes = self.root = self.cholesky = None
+        self.local = None
+        if kernel.growth is not None:
+            wider = .5*kernel.growth.detach()
+            self.local = torch.cat((F.pad(wider, (0, space.size-states)),
+                                    F.pad(wider, (0, rows-space.size-states))), 1)
+        self.slopes = self.root = self.cholesky = self.scale = None
 
     def factor(self, slopes):
         """Sets the slopes D^2 (graphs, rows) of the responses. Slopes within PRECONDITIONER_DRIFT of those of the last
         factorization keep it: the inverse of 1 + D K' D at the earlier slopes preconditions as well."""
         if self.slopes is not None and bool(((slopes-self.slopes).abs() <= PRECONDITIONER_DRIFT*self.slopes).all()):
             return
-        self.slopes, self.root = slopes, slopes.sqrt()[..., None]
+        self.slopes = slopes
+        if self.local is not None:
+            self.scale = (1.+slopes*self.local).rsqrt()[..., None]
+            slopes = slopes*self.scale.squeeze(-1).square()
+        self.root = slopes.sqrt()[..., None]
         gram = (self.table*slopes[:, None])@self.table.transpose(1, 2)
         gram.diagonal(dim1=1, dim2=2).add_(1.)
         self.cholesky = torch.linalg.cholesky(gram)
 
     def __call__(self, v):
+        if self.scale is not None:
+            v = self.scale*v
         solved = torch.cholesky_solve(self.table@(self.root*v), self.cholesky)
-        return v-self.root*(solved.transpose(1, 2)@self.table).transpose(1, 2)
+        v = v-self.root*(solved.transpose(1, 2)@self.table).transpose(1, 2)
+        return v if self.scale is None else self.scale*v
 
 
 def conjugate_gradients(operator, b, preconditioner, tolerance, start=None, size=None, limit=SOLVER_ITERATIONS):
@@ -222,6 +242,8 @@ def minimum(model, response, space, charge, reach=None, thermal=None, electrons=
     formal = formal-rest*formal.sum(-1, keepdim=True)/rest.sum(-1, keepdim=True).clamp(min=1.)
     # the ground levels on the energy grids and the electrons of the conduction states, of the excited state
     partition = carriers = excited = held = None
+    # what a carrier adds to the band opening of every excited atom, and the charges of its sites in the ground state
+    growth = before = None
 
     def conduction(delta, states=None):
         first = slice(states)
@@ -389,6 +411,9 @@ def minimum(model, response, space, charge, reach=None, thermal=None, electrons=
         charges, moments = m[:, :sites], m[:, sites:]
         energy = ((charges*level-energy_at(level, gap)-level_bias*charges).sum(-1)
                   + ((moments-d0)*field-.5*polar*field.square()).sum(-1)-(m*applied).sum(-1))
+        if growth is not None:
+            moved = charges-before
+            energy = energy+.25*(growth*(moved[:, :growth.shape[1]]-moved[:, size:]).square()).sum(-1)
         return energy if gap is None else energy+gap*carriers
 
     total, column = applied+drive, F.pad(atoms, (0, (count-1)*size))[..., None]
@@ -422,7 +447,14 @@ def minimum(model, response, space, charge, reach=None, thermal=None, electrons=
         columns = torch.stack((F.pad(mask, (0, rows)), F.pad(held, (size, rows))), -1)
         start = (sited(m.detach()+F.pad(resting.detach(), (0, rows)), -resting[:, :states].detach()),
                  F.pad(lam.detach(), (0, 1)))
-        m, lam, level, field = solve(Kernel(space, states), total, columns, level_bias, mask,
+        growth = model.response.excitation_opening(space.attrs[:, :states])
+        if growth is not None:
+            # the carriers of every atom, from the charges of its two sites beyond those of the ground state
+            # (PotentialResponse.minimum)
+            growth, before = growth*held, torch.cat((m[:, :size]+resting, -resting[:, :states]), 1)
+            wider = .5*growth*(before[:, :states]-before[:, size:])
+            total = total+F.pad(torch.cat((F.pad(wider, (0, size-states)), -wider), 1), (0, rows))
+        m, lam, level, field = solve(Kernel(space, states, growth), total, columns, level_bias, mask,
                                      torch.stack((charge, -carriers), -1), start, int(training)+int(consumed))
         # the splitting of every atom, from its level to that of its conduction states
         excitation = ground, F.pad((level[:, :states]-level[:, size:]+lam[:, 1:])*held, (0, size-states))

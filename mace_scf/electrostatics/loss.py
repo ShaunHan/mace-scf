@@ -261,6 +261,23 @@ def weighted_mean_squared_error_band_gap(ref: Batch, pred: TensorDict) -> torch.
     return torch.mean(configs_weight * error.square().sum(-1))
 
 
+def weighted_mean_squared_error_quasi_fermi_level_splitting(ref: Batch, pred: TensorDict) -> torch.Tensor:
+    # quasi_fermi_level_splitting: [n_graphs, ], of the excited frames. The splitting is dE/dX, the derivative of the
+    # energy with respect to the excited electrons X, as a force is its derivative with respect to a position: the
+    # energy of an excited state is that of its ground state and the integral of the splitting from 0 to X. The label
+    # holds the slope of the energy along X where the energy label holds its value. Its error counts as the energy
+    # error per atom that it makes over the excitation: an error that grows from 0 at X = 0, where the band gap label
+    # holds the splitting, to delta at X is an energy error X delta / 2. The term has the unit of energy_per_atom and
+    # takes its weight.
+    if pred.get("quasi_fermi_level_splitting") is None:
+        return ref.weight.new_zeros(())
+    num_atoms = ref.ptr[1:] - ref.ptr[:-1]  # [n_graphs, ]
+    excited_electrons = ref.excited_electrons.reshape(-1)
+    configs_weight = ref.weight * ref.quasi_fermi_level_splitting_weight * (excited_electrons != 0.0)  # [n_graphs, ]
+    error = ref["quasi_fermi_level_splitting"].reshape(-1) - pred["quasi_fermi_level_splitting"].reshape(-1)
+    return torch.mean(configs_weight * torch.square(0.5 * excited_electrons * error / num_atoms))
+
+
 def label_electrons(ref: Batch, energies: torch.Tensor, width: float):
     """States of every density of states label between its Fermi level and each of energies, electrons above and
     holes below it, smoothed by Gaussian steps of width; and the energies at least two widths inside the label."""
@@ -406,6 +423,7 @@ _LOSS_FUNCTIONS = {
     "field_features": weighted_mean_squared_error_field_feats,
     "vacuum_potential": weighted_mean_squared_error_vacuum_potential,
     "band_gap": weighted_mean_squared_error_band_gap,
+    "quasi_fermi_level_splitting": weighted_mean_squared_error_quasi_fermi_level_splitting,
     "dos": weighted_mean_squared_error_dos,
     "fourier_density": FourierDensityError,
     "fourier_potential": FourierPotentialError,

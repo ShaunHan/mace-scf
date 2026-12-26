@@ -903,6 +903,7 @@ FULL_RMSE = (
     ("ESPvac", "ESPvac / mV", "mV", 1, "rmse_vacuum_potential", ("vacuum_potential",)),
     ("VBM_CBM", "VBM_CBM / meV", "meV", 1, "rmse_vbm_cbm", None),
     ("Eg", "Eg / meV", "meV", 1, "rmse_band_gap", ("band_gap", "dos")),
+    ("QFLS", "QFLS / meV", "meV", 1, "rmse_quasi_fermi_level_splitting", ("quasi_fermi_level_splitting",)),
     ("DOS", "DOS / me / atom", "me", 1, "rmse_dos", ("dos",)),
 )
 
@@ -940,7 +941,8 @@ def full_rmse_lines(valid_loss, metrics, epoch, loss_fn):
                        for name, _, unit, digits, keys in full_rmse_targets(loss_fn, metrics))
     lines = [(logging.INFO, f"Epoch {epoch}: loss={valid_loss:.4f}, {values}")]
     for name, key in (("the energy per atom", "largest_energy"), ("the Fermi level", "largest_fermi_level"),
-                      ("the work function", "largest_work_function"), ("the band gap", "largest_band_gap")):
+                      ("the work function", "largest_work_function"), ("the band gap", "largest_band_gap"),
+                      ("the quasi-Fermi level splitting", "largest_quasi_fermi_level_splitting")):
         if metrics.get(key):
             lines.append((logging.DEBUG, f"Largest validation errors of {name}, label - model (meV) and share of "
                                          f"the squared error: {metrics[key]}"))
@@ -973,14 +975,16 @@ def largest_errors(delta, names, count=5):
 
 class ResponseErrors:
     """Validation errors of the Fermi level, vacuum potential, work function, band edges, density of states, magnetic
-    moment and Fourier fields over the batches of evaluate, and the frames of the largest errors."""
+    moment, quasi-Fermi level splitting and Fourier fields over the batches of evaluate, and the frames of the largest
+    errors."""
 
     def __init__(self, model, loss_fn):
         self.numbers = getattr(model, "atomic_numbers", None)
         self.smearing_widths = fourier_smearing_widths(loss_fn)
         self.deltas = {key: [] for key in ("energy", "fermi_level", "vacuum_potential", "work_function", "band_gap",
-                                           "vbm_cbm", "dos", "magnetic_moment")}
-        self.frames = {key: [] for key in ("energy", "fermi_level", "work_function", "band_gap")}
+                                           "vbm_cbm", "dos", "magnetic_moment", "quasi_fermi_level_splitting")}
+        self.frames = {key: [] for key in ("energy", "fermi_level", "work_function", "band_gap",
+                                           "quasi_fermi_level_splitting")}
         self.fourier = {}
 
     def add(self, batch, output):
@@ -1008,6 +1012,11 @@ class ResponseErrors:
             edges = batch.fermi_level[:, None] + 0.5 * batch.band_gap[:, None] * batch.band_gap.new_tensor([-1.0, 1.0])
             keep("vbm_cbm", edges - torch.stack((output["valence_band_maximum"], output["conduction_band_minimum"]),
                                                 -1), observed & (batch.fermi_level_weight > 0.0))
+        if output.get("quasi_fermi_level_splitting") is not None:
+            # dE/dX of the excited frames that have its label
+            observed = (batch.quasi_fermi_level_splitting_weight > 0.0) & (batch.excited_electrons.reshape(-1) != 0.0)
+            keep("quasi_fermi_level_splitting", batch.quasi_fermi_level_splitting.reshape(-1)
+                 - output["quasi_fermi_level_splitting"].reshape(-1), observed)
         if output.get("dos_electrons") is not None:
             squares, observed = dos_squared_errors(batch, output)
             keep("dos", squares.sqrt(), observed & (batch.dos_weight > 0.0))

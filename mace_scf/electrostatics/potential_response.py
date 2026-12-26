@@ -92,7 +92,8 @@ class PotentialResponse(ScaleShiftMACE):
     a frame add up to zero before its states answer. The states fill with the Fermi-Dirac function at the electronic
     temperature of a frame (electronic_temperature, K, zero by default), and the excited electrons of a frame
     (excited_electrons) fill the states its ground state leaves empty up to their own quasi-Fermi level, as charges
-    as wide as their elements make them."""
+    as wide as their elements make them. With excitation_opening, the band opening of an excited atom grows with the
+    holes and the electrons that it holds (minimum)."""
 
     newton_steps, newton_tolerance = 200, 1.e-6
     # how the linear equations of the Newton steps of the minimum are solved. 'direct': by factorizing the matrix of
@@ -116,7 +117,8 @@ class PotentialResponse(ScaleShiftMACE):
     def __init__(self, density_width=1.5, kspace_cutoff_factor=1., fermi_level_offset=0.,
                  short_range_potential=True, energy_range=ENERGY_RANGE, smearing_width=RESOLUTION,
                  band_edge_density=None, max_l=1, completion_max_l=None, spin_polarized=False, vector_layers=None,
-                 atomic_formal_charges=None, hybridization=False, bloch_length=BLOCH_LENGTH, **kwargs):
+                 atomic_formal_charges=None, hybridization=False, bloch_length=BLOCH_LENGTH,
+                 excitation_opening=False, **kwargs):
         super().__init__(keep_last_layer_irreps=True, **kwargs)
         irreps = o3.Irreps(str(self.products[0].linear.irreps_out))
         # the response reads the scalars and vectors; higher irreps of the backbone (2e, ...) feed its energy alone
@@ -147,7 +149,7 @@ class PotentialResponse(ScaleShiftMACE):
                                        num_elements, len(sources), energy_range=energy_range,
                                        smearing_width=float(smearing_width), max_l=self.max_l,
                                        completion_max_l=self.completion_max_l, spin_polarized=spin_polarized,
-                                       vector_layers=vector_layers)
+                                       vector_layers=vector_layers, excitation_opening=excitation_opening)
         # the states of bonded atoms hybridize through orbitals up to the order of the moments, s and p
         self.hybridization = Hybridization(float(self.r_max), self.atomic_numbers.tolist(),
                                            self.response.chemical_scalar.out_features,
@@ -228,6 +230,14 @@ class PotentialResponse(ScaleShiftMACE):
         delta - gap of the potential which that Gaussian meets, gap the quasi-Fermi level splitting. In the dual the
         atoms lose the electrons x_i of their conduction states, the conduction states hold them with A_i = -int x_i
         over their level, and it gains gap (X + X_0), X_0 the sum of the x_i in the ground state; gap = dE/dX.
+
+        The bands of DFT move apart as they are excited, which the bands of the ground state alone cannot do. In a
+        model with an excitation opening the band opening of an excited atom is therefore wider by g n_i: n_i =
+        h_i + e_i are its carriers, the holes h_i that its states hold beyond those of the ground state and the
+        electrons e_i that its conduction states hold beyond them, and g is what a carrier adds, by the element of
+        the atom (AtomicResponse.excitation_opening, V/e). Its states lie g n_i/2 lower and its conduction states
+        g n_i/2 higher, and the energy gains sum_i g n_i^2/4, convex in the charges of the two sites of the atom. It
+        vanishes with X: the ground state does not feel it.
         """
         bias, dd_dE, coefficients, d0, amplitudes, band_offset, opening, splitting, background = response
         mask, size, count = space.present, space.size, space.num_moments
@@ -342,7 +352,7 @@ class PotentialResponse(ScaleShiftMACE):
             p, mu, _, _, _ = linearized(torch.zeros_like(mask))
             p, mu, kp, _ = ascend(p, mu)
         charges, mu, gap, level = settled(p, mu, kp)
-        sites, excitation, wide = size, None, None
+        sites, excitation, wide, growth = size, None, None, None
         if electrons is not None:
             # the conduction states are those the ground state leaves empty, on the atoms of the excited cells; the
             # excited state starts from the ground state
@@ -362,6 +372,17 @@ class PotentialResponse(ScaleShiftMACE):
             kernel = sited(sited(kernel.transpose(1, 2), cross.transpose(1, 2)).transpose(1, 2),
                            sited(cross, own).transpose(1, 2))
             drive, applied = sited(drive, drive_c), sited(applied, conduction_projection(spectrum, space))
+            growth = self.response.excitation_opening(space.attrs[:, :states])
+            if growth is not None:
+                # the band opening grows with the carriers of every atom: the charge of its states less that of its
+                # conduction states (pair), beyond those of the ground state (before)
+                growth, before = growth*held, torch.cat((charges+resting, -resting[:, :states]), 1)
+                each = torch.eye(states, dtype=mask.dtype, device=mask.device)
+                pair = torch.cat((F.pad(each, (0, size-states)), -each), 1)
+                wider = (pair.t()*.5*growth[:, None])@pair
+                rest = kernel.shape[-1]-sites
+                kernel = kernel+F.pad(wider, (0, rest, 0, rest))
+                drive = drive+F.pad((wider@before[..., None]).squeeze(-1), (0, rest))
             effective, drive_q, screening = screen_moments(kernel, applied+drive, dd_dE, d0, sites)
             mask, bias = torch.cat((mask, held), 1), torch.cat((bias, bias[:, :states]), 1)
             drive_q = drive_q*mask
@@ -378,6 +399,9 @@ class PotentialResponse(ScaleShiftMACE):
                   + .5*((moments[:, sites:]-d0)*field[:, sites:]).sum(-1)-(moments*applied).sum(-1))
         if gap is not None:
             energy = energy+gap*carriers
+        if growth is not None:
+            moved = charges-before
+            energy = energy+.25*(growth*(moved[:, :states]-moved[:, size:]).square()).sum(-1)
         atoms = moments if wide is None else torch.cat((moments[:, :size], moments[:, sites:]), 1)
         state = torch.cat((atoms.reshape(len(atoms), count, size).transpose(1, 2), amplitudes), -1)
         return state, energy, level[:, :size], excitation, wide

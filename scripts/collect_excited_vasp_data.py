@@ -7,7 +7,8 @@ dft_metadata.json. The excited frame has the free energy of its occupations (VAS
 Gaussian entropy term, that of VASP's EENTRO for ISMEAR = 0) and the forces, density and potentials of its run. Its
 Fermi level, band gap and DOS are those of its ground state, with a weight of 0 (config_<label>_weight), so that they
 count once in the loss and in the errors, in the frame of the ground state. vasp_quasi_fermi_level_splitting, the
-quasi-Fermi level of its conduction bands above that of its valence bands, is for validation, not training. A ground
+quasi-Fermi level of its conduction bands above that of its valence bands, is the derivative dE/dX of its energy: a
+training label, with the key quasi_fermi_level_splitting of a head and the loss quasi_fermi_level_splitting. A ground
 state has excited_electrons 0 and a splitting of 0. Each excited frame reports how far the occupations of its own
 eigenvalues are from those it held, and the share of its highest band that it fills.
 """

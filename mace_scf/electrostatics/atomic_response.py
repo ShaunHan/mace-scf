@@ -32,6 +32,9 @@ REACH = 6
 INSULATING_LEVEL_RANGE = 1.5
 # Boltzmann constant (eV/K)
 BOLTZMANN = 8.617333262e-5
+# what a carrier adds to the band opening of an excited atom (V/e) per unit of the number of its element, and the
+# range of that number around zero over which it sets in (excitation_opening)
+EXCITATION_OPENING, EXCITATION_ONSET = 40., 1./700.
 # Gaussian steps whose sum is the Fermi-Dirac function (fermi_nodes): its occupations to 1.2e-4, and its tails to 1%
 # down to exp(-30)
 FERMI_NODES = 8
@@ -156,12 +159,13 @@ class AtomicResponse(nn.Module):
     edges. Each spin holds half of the states, split by the spin splitting. At an electronic temperature the states
     fill with the Fermi-Dirac function (thermal_widths), and charges and energies count from the neutral atom at zero
     temperature. The electrons in the conduction states of an excited state are a charge of their own width, one
-    learned width per element (conduction_extent).
+    learned width per element (conduction_extent). With excitation_opening, the band opening of an excited atom grows
+    with the holes and the electrons that it holds, by one learned number per element (excitation_opening).
     """
 
     def __init__(self, num_scalars, num_vectors, num_layers, num_elements, num_sources, energy_range=ENERGY_RANGE,
                  smearing_width=RESOLUTION, width=64, max_l=1, completion_max_l=1, spin_polarized=False,
-                 vector_layers=None):
+                 vector_layers=None, excitation_opening=False):
         super().__init__()
         # linear maps of every layer, summed
         self.mixer_scalar = nn.Parameter(torch.randn(num_layers*num_scalars, num_scalars))
@@ -190,6 +194,8 @@ class AtomicResponse(nn.Module):
         self.band_opening_readout = nn.Linear(width, 1, bias=False)
         self.background_readout = nn.Linear(width, 1)
         self.species_conduction_width = nn.Parameter(torch.zeros(num_elements))
+        if excitation_opening:
+            self.species_excitation_opening = nn.Parameter(torch.zeros(num_elements))
         self.spin_polarized = bool(spin_polarized)
         if self.spin_polarized:
             self.species_spin_splitting = nn.Parameter(torch.zeros(num_elements))
@@ -209,6 +215,13 @@ class AtomicResponse(nn.Module):
         nn.init.constant_(self.background_readout.bias, BACKGROUND_START/BACKGROUND_SCALE)
         self.register_buffer('scalar_unit', torch.ones(num_scalars))
         self.register_buffer('vector_unit', torch.ones(num_vectors))
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        # weights saved before the model had its excitation opening: the opening starts from zero
+        name = prefix+'species_excitation_opening'
+        if hasattr(self, 'species_excitation_opening') and name not in state_dict:
+            state_dict[name] = torch.zeros_like(self.species_excitation_opening)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def mix(self, scalars, vectors):
         return (scalars@self.mixer_scalar/math.sqrt(self.mixer_scalar.shape[1]),
@@ -305,6 +318,17 @@ class AtomicResponse(nn.Module):
         """What the squared width (A^2) of the charge of the conduction states of every atom has above width^2, that
         of its other charges: a Gaussian between one and two widths wide, by its element."""
         return 3.*width**2*torch.sigmoid(attrs@self.species_conduction_width)
+
+    def excitation_opening(self, attrs):
+        """What every carrier of an excited atom, a hole of its valence states or an electron of its conduction
+        states, adds to its band opening (V/e), by its element: EXCITATION_OPENING times the number of the element
+        where that is positive and nothing where it is negative, rounded over EXCITATION_ONSET. It is never
+        negative, so that the energy stays convex, and nearly zero at the start, 0.04 V/e: a model starts with the
+        bands of its ground state. None for a model without one: its excited states keep the bands of its ground
+        state."""
+        if not hasattr(self, 'species_excitation_opening'):
+            return None
+        return EXCITATION_OPENING*EXCITATION_ONSET*F.softplus(attrs@self.species_excitation_opening/EXCITATION_ONSET)
 
     def moments(self, coefficients, level, opening, background, splitting, thermal=None, excitation=None):
         """Magnetic moment of every atom (Bohr magnetons). With excitation = (partition, gap), of the excited state

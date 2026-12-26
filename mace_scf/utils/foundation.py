@@ -53,6 +53,8 @@ def build_potential_response(args, model_config, train_loader, atomic_energies):
         spin_polarized=any('fourier_magnetization_density' in head.get('info_keys', {})
                            for head in args.heads.values()),
         vector_layers=vector_layers,
+        # frames with excited electrons give the model its excitation opening
+        excitation_opening=any('excited_electrons' in head.get('info_keys', {}) for head in args.heads.values()),
         # the atoms of the elements without a formal charge, e.g. a metal, share what the others leave over
         atomic_formal_charges=[float(formal.get(int(z), 0.)) for z in model_config['atomic_numbers']],
         hybridization=args.hybridization,
