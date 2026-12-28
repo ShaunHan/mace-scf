@@ -10,7 +10,8 @@ from .fourier_mesh import FourierMesh
 
 # Gaussian tails below exp(-TAIL) are dropped from the sums of the counter charge
 TAIL = 36.
-# the charges of an isolated system reach their Gaussian tails at exp(-ISOLATED_TAIL) of the peak from their atoms
+# the Coulomb interaction of an isolated system is cut off where the overlap of two of its charges, a Gaussian sqrt(2)
+# times as wide as they are, has fallen to exp(-ISOLATED_TAIL) of its peak
 ISOLATED_TAIL = 9.
 # cosines and sines (graphs x plane waves x atoms) from which a FourierSpace with mesh 'auto' takes a mesh
 TABLE_SIZE = 2**25
@@ -100,12 +101,12 @@ def isolated_coulomb(space, positions, pbc):
     lengths = torch.stack((torch.linalg.vector_norm(b, dim=-1), torch.linalg.vector_norm(c, dim=-1)), -1)
     section = torch.linalg.vector_norm(torch.linalg.cross(b, c), dim=-1)/lengths.amax(-1)
     radius = .5*torch.where(space.wire, section, heights.amin(-1))
-    # the spread of the charges: their atoms from the centre, across the axis of a wire, and the reach of their tails
+    # the spread of the charges: their atoms from the centre, across the axis of a wire, and the reach of their overlap
     atoms = space.pack(positions.detach())
     centre = (atoms*space.present[..., None]).sum(1)/space.present.sum(-1, keepdim=True)
     offset = atoms-centre[:, None]
     offset = offset-torch.where(space.wire[:, None, None], (offset@axis[..., None])*axis[:, None, :], 0.)
-    spread = 2*(torch.linalg.vector_norm(offset, dim=-1)*space.present).amax(-1)+2*space.widest*math.sqrt(2*ISOLATED_TAIL)
+    spread = 2*(torch.linalg.vector_norm(offset, dim=-1)*space.present).amax(-1)+2*space.widest*math.sqrt(ISOLATED_TAIL)
     short = (space.isolated | space.wire) & (spread > radius)
     if bool(short.any()):
         i = int(torch.nonzero(short)[0])

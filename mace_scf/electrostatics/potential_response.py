@@ -53,6 +53,21 @@ def screen_moments(kernel, total, response, d0, size):
     return k_qq-coupling.transpose(1, 2)@y, t_q, (root, y, z)
 
 
+def repeated(values, times):
+    return values.detach().repeat(times, *[1]*(values.ndim-1))
+
+
+def copies(data, times):
+    """The frames of a batch several times, one copy of the batch after the other."""
+    atoms, frames = len(data['batch']), len(data['ptr'])-1
+    copy = torch.arange(times, device=data['batch'].device)[:, None]
+    many = {key: repeated(values, times) for key, values in data.items() if torch.is_tensor(values) and values.ndim}
+    many['edge_index'] = (data['edge_index'][:, None]+atoms*copy).flatten(1)
+    many['batch'] = (data['batch']+frames*copy).flatten()
+    many['ptr'] = torch.cat((data['ptr'][:1], (data['ptr'][1:]+atoms*copy).flatten()))
+    return many
+
+
 def screened_moments(charges, d0, screening):
     root, y, z = screening
     return d0+root*(z-(y@charges[..., None]).squeeze(-1))
@@ -467,23 +482,26 @@ class PotentialResponse(ScaleShiftMACE):
         return self.hybridization(chemical, space.attrs, space, data['edge_index'], ctx.vectors, ctx.lengths,
                                   data['unit_shifts'], band, place, w, training, self.hybridization_solver)
 
-    @staticmethod
-    def higher_states(index, relaxed, batch):
+    def higher_states(self, data, features, index, **options):
         """The index-th excited state (cells,) of every cell: the levels (cells, 2) that it skips below and above the
-        Fermi level, and its moments. relaxed gives the moments and the energy of the states that skip these levels.
+        Fermi level, and its moments. features is what the backbone gives for the atoms.
 
         An excited state of a molecule has a hole in its k-th level below the Fermi level and an electron in its l-th
         level above it: k = l = 1 in the first, and the others follow by their energy. A pair lies above the k l - 1
-        pairs of levels nearer to the Fermi level: only those with k l <= index are solved."""
-        top = int(index.max())
+        pairs of levels nearer to the Fermi level: only those with k l <= index are solved, as one batch of copies."""
+        top, batch = int(index.max()), data['batch']
         pairs = index.new_tensor([(k, l) for k in range(1, top+1) for l in range(1, top+1) if 1 < k*l <= top])
         # a cell whose state lies below a pair stays in its first state
         skipped = (pairs[:, None]-1.)*(pairs.prod(-1)[:, None] <= index)[..., None]
-        moments, energies = zip(*map(relaxed, skipped))
-        energies = torch.stack(energies).masked_fill(skipped.sum(-1) == 0., float('inf'))
+        states = self.forward({**copies(data, len(pairs)), 'skipped_levels': skipped.flatten(0, 1),
+                               'features': [repeated(values, len(pairs)) for values in features]}, **options)
+        energies = states['energy'].reshape(len(pairs), -1).masked_fill(skipped.sum(-1) == 0., float('inf'))
         chosen = energies.argsort(0).gather(0, (index-2).clamp(min=0)[None])[0]
-        return (skipped[chosen, torch.arange(len(index), device=index.device)], None if moments[0] is None else
-                torch.stack(moments)[chosen[batch], torch.arange(len(batch), device=index.device)])
+        moments = states['relaxed_moments']
+        if moments is not None:
+            atoms = torch.arange(len(batch), device=batch.device)
+            moments = moments.reshape(len(pairs), len(batch), -1)[chosen[batch], atoms]
+        return skipped[chosen, torch.arange(len(index), device=index.device)], moments
 
     def relaxed_moments(self, energy_of, coupling, moments, total, data, training, relax):
         """The moments (atoms, components) of the state that every frame has from its start moments, and its energy: the
@@ -544,7 +562,8 @@ class PotentialResponse(ScaleShiftMACE):
                 raise ValueError('total_magnetic_moment needs a model with exchange, whose energy knows the spins')
             ctx = prepare_graph(data)
             positions, batch = ctx.positions, data['batch']
-            node_energy, scalars, vectors = self.backbone(data, ctx)
+            features = data.get('features') or self.backbone(data, ctx)
+            node_energy, scalars, vectors = features
             iterative = self.newton_linear_solver == 'iterative'
             if not iterative and self.newton_linear_solver != 'direct':
                 raise ValueError(f'newton_linear_solver is direct or iterative, not {self.newton_linear_solver}')
@@ -591,16 +610,22 @@ class PotentialResponse(ScaleShiftMACE):
                     return None, solved(None, skipped)[0].detach()
                 return self.relaxed_moments(lambda field: solved(field, skipped)[0], coupling, moments, total, data,
                                             training, relax_moments)
-            coupling = alone = moments = field = skipped = None
-            index = data.get('excited_state')
+            coupling = alone = moments = field = None
+            index, skipped = data.get('excited_state'), data.get('skipped_levels')
             if exchange is not None:
                 coupling = exchange(space.unpack(chemical), data['node_attrs'], ctx.lengths, data['edge_index'],
                                     None if self.hubbard is None else data['hubbard_u'])
                 alone = self.response.alone(chemical, vector, space.attrs, space.present,
                                             space.pack(coupling.own*coupling.mean_moments))
                 moments = data['initial_magmoms'].reshape(len(positions), -1).to(space.volume)
+            if skipped is not None:
+                # a candidate of higher_states
+                return dict(zip(('relaxed_moments', 'energy'), relaxed(skipped)))
             if index is not None and bool((index > 1.).any()):
-                skipped, moments = self.higher_states(index.reshape(-1).long(), relaxed, batch)
+                skipped, moments = self.higher_states(
+                    data, features, index.reshape(-1).long(), training=training, relax_moments=relax_moments,
+                    insulating_atom_charge_constraint=insulating_atom_charge_constraint,
+                    insulating_level_range=insulating_level_range)
             elif exchange is not None:
                 moments, _ = relaxed(None)
             if exchange is not None:
