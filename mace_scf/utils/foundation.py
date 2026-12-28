@@ -55,6 +55,9 @@ def build_potential_response(args, model_config, train_loader, atomic_energies):
         vector_layers=vector_layers,
         # frames with excited electrons give the model its excitation opening
         excitation_opening=any('excited_electrons' in head.get('info_keys', {}) for head in args.heads.values()),
+        # the states S1, S2, ... or T1, T2, ... that the frames tell apart
+        excited_states=int(max(float(data.excited_state) for data in train_loader.dataset))
+        if any('excited_state' in head.get('info_keys', {}) for head in args.heads.values()) else 0,
         # the moments of the atoms are variables of the energy, coupled by exchange
         exchange=args.exchange,
         # the Hubbard U of every atom is an input where the arrays_keys name it
@@ -133,9 +136,9 @@ def adopt_foundation(model, foundation):
 
 
 def starting_errors(model, loader, device, forces=False, size=64):
-    """Energy zeros by element, and per eV of the Hubbard U of every element in a model with one, fitted to the energy
-    errors per atom of size training frames (all with None), the errors before and after the fit, and the squared
-    force errors."""
+    """Energy zeros by element, per eV of the Hubbard U of every element in a model with one and per pair of an excited
+    electron and its hole in a model with excited states, fitted to the energy errors per atom of size training frames
+    (all with None), the errors before and after the fit, and the squared force errors."""
     fractions, residuals, weights, squares = [], [], [], []
     dataset = loader.dataset
     size = len(dataset) if size is None else min(len(dataset), size)
@@ -149,6 +152,8 @@ def starting_errors(model, loader, device, forces=False, size=64):
         size = counts.sum(-1)
         if model.hubbard is not None:
             counts = torch.cat((counts, scatter_sum(batch.node_attrs*batch.hubbard_u[:, None], batch.batch, dim=0)), -1)
+        if model.excitations is not None:
+            counts = torch.cat((counts, model.excitations.counts(batch)), -1)
         fractions.append(counts/size[:, None])
         residuals.append((batch.energy-output['energy'].detach())/size)
         weights.append(batch.weight*batch.energy_weight)
@@ -192,10 +197,12 @@ def condition_energy(model, loader, device):
     """Energy zeros by element (E0s), the least-squares fit of the energies per atom of all training frames to the
     model, as MACE's estimated E0s: those of the starting model stay fixed in the training, and every saved model
     gets those of its own weights. A model with a Hubbard U has a second zero for every element, per eV of its U: DFT
-    and DFT+U count their energies from different zeros."""
+    and DFT+U count their energies from different zeros. A model with excited states has one for the pair of an
+    excited electron and its hole, of a singlet and of a triplet."""
     delta, before, after, _ = starting_errors(model, loader, device, size=None)
     count = len(model.atomic_numbers)
-    zeros, slopes = delta[:count], delta[count:]
+    zeros, slopes, pairs = delta.split((count, 0 if model.hubbard is None else count,
+                                        0 if model.excitations is None else len(model.excitations.zeros)))
     model.atomic_energies_fn.atomic_energies.add_(
         zeros.to(device).reshape_as(model.atomic_energies_fn.atomic_energies))
     if len(slopes):
@@ -203,8 +210,11 @@ def condition_energy(model, loader, device):
         # the U that an atom of every element has in an oxide, for simulations that leave it to the model
         for frame in loader.dataset:
             model.hubbard.values.clamp_(min=(frame.node_attrs*frame.hubbard_u[:, None]).amax(0).to(device))
+    if len(pairs):
+        model.excitations.zeros.add_(pairs.to(device))
     logging.info(f'Energy zeros (E0s) shifted by {zeros.tolist()} eV'
                  + (f', per eV of the Hubbard U by {slopes.tolist()} eV' if len(slopes) else '')
+                 + (f', of the excited electrons by {pairs.tolist()} eV' if len(pairs) else '')
                  + f', the least-squares fit to the {len(before)} '
                  f'training frames: energy per atom {float(before.square().mean().sqrt())*1e3:.1f} -> '
                  f'{float(after.square().mean().sqrt())*1e3:.1f} meV')

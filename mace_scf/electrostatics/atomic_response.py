@@ -37,8 +37,6 @@ BOLTZMANN = 8.617333262e-5
 EXCITATION_OPENING, EXCITATION_ONSET = 40., 1./700.
 # electrons in either closed shell of an atom, the core at the lowest of its energies and the continuum at the highest
 CLOSED_SHELL = 8.
-# how sharply, in levels, the middle of a level is found in the states that it passes (AtomicResponse.edge)
-LEVEL_WIDTH = .2
 # Gaussian steps whose sum is the Fermi-Dirac function (fermi_nodes): its occupations to 1.2e-4, and its tails to 1%
 # down to exp(-30)
 FERMI_NODES = 8
@@ -230,11 +228,13 @@ class AtomicResponse(nn.Module):
         return (scalars@self.mixer_scalar/math.sqrt(self.mixer_scalar.shape[1]),
                 torch.einsum('...kc,kd->...dc', vectors, self.mixer_vector)/math.sqrt(self.mixer_vector.shape[1]))
 
-    def features(self, scalars, vectors):
+    def normalized(self, scalars, vectors):
+        """The scalars and vectors of all layers mixed, in units of their size in the training data."""
         scalars, vectors = self.mix(scalars, vectors)
-        chemical = self.chemical_scalar(torch.asinh(scalars)/self.scalar_unit)
-        vector = vector_asinh(vectors/self.vector_unit[:, None])
-        return chemical, self.chemical_vector(vector.transpose(-1, -2)).transpose(-1, -2)
+        return torch.asinh(scalars)/self.scalar_unit, vector_asinh(vectors/self.vector_unit[:, None])
+
+    def features(self, scalars, vectors):
+        return self.chemical_scalar(scalars), self.chemical_vector(vectors.transpose(-1, -2)).transpose(-1, -2)
 
     def hidden(self, chemical, vector):
         return self.shared(torch.cat((chemical, torch.asinh(vector.square().sum(-1))), -1))
@@ -309,76 +309,36 @@ class AtomicResponse(nn.Module):
         return ((states*thermal_fill(-self.places(level, opening), w, thermal)[0]).sum(-1)*w
                 + DOS_FLOOR*(partition-level))
 
-    def promotion(self, coefficients, opening, background, origin, ground, mask, splitting=None, reach=None,
-                  thermal=None, skipped=None, spins=None):
-        """The electrons of a state that have a Fermi level of their own: the function occupied(delta, side, atoms) of
-        the levels delta of all atoms, or of the first ones, gives their number, their density of states and the
-        integral of the number over the level. In an excited state they fill the conduction states, those that the
-        ground state, whose levels are ground, leaves empty. In a cell of a fixed total moment they are those of the
-        spin up: spins = (up, moment, total) holds its bands, the moment of every neutral atom (SpinResponse), half of
-        which either spin has given or taken, and the electrons (cells, 1) of the spin up in all, beyond half of those
-        of the neutral atoms, NaN where the total moment is free. Side 0 gives them at the level of the other
-        electrons, side 1 at their own.
-
-        A higher state skips levels, skipped (cells, 2) of them below and above the Fermi level: these keep the
-        electrons of the ground state, and the holes and the electrons go to the next levels. With a fixed total
-        moment, the last electron of the spin up goes to a higher level of its spin and the first hole of the spin
-        down to a lower one."""
-        w, middle, sides = self.dos_width, ground+origin, (coefficients, coefficients)
-        aligned = torch.zeros_like(ground[:, :1], dtype=torch.bool)
-        if spins is not None:
-            up, moment, total = spins
-            aligned = ~total.isnan()
-            sides = [torch.where(aligned[..., None], x, coefficients) for x in (coefficients-up, up)]
+    def promotion(self, coefficients, opening, background, origin, ground, splitting=None, reach=None, thermal=None,
+                  spins=None):
+        """The electrons of a state that have a Fermi level of their own: the function occupied(delta, atoms) of the
+        levels delta of all atoms, or of the first ones, gives their number, their density of states and the integral
+        of the number over the level. In an excited state they fill the conduction states, those that the ground
+        state, whose levels are ground, leaves empty. In a cell of a fixed total moment they are those of the spin up:
+        spins = (up, moment, fixed) holds its bands, the moment of every neutral atom (SpinResponse), half of which
+        either spin has given or taken, and the cells (cells, 1) with a fixed total moment."""
+        w = self.dos_width
 
         def places(level):
             return self.spin_states(coefficients, self.places(level, opening), splitting)[1]/w
         neutral = places(origin)
         within = 1. if reach is None else gaussian_step(reach/w-neutral.abs())
+        # the states that they fill, with a floor of their density of states, and their number at the neutral level
+        states = self.spin_states(coefficients, neutral, splitting)[0]*within*gaussian_step(places(ground+origin))
+        floor, number = torch.full_like(ground, DOS_FLOOR), DOS_FLOOR*ground
+        if spins is not None:
+            up, moment, fixed = spins
+            up = up*within
+            states = torch.where(fixed[..., None], up, states)
+            floor = torch.where(fixed, .5*background, floor)
+            number = torch.where(fixed, .5*moment-(up*gaussian_step(-neutral)).sum(-1)*w, number)
+        integral = (states*thermal_fill(-neutral*w, w, thermal)[2]).sum(-1)*w**2
 
-        def site(side, first, last):
-            """What the electrons of a side fill: the states above the level last, or all of the spin up without those
-            that lie between first and last, the floor of their density of states, and their number and its integral
-            at the neutral level."""
-            bands = self.spin_states(sides[side], neutral, splitting)[0]*within
-            states, floor = bands*gaussian_step(places(last)), torch.full_like(last, DOS_FLOOR)
-            number = DOS_FLOOR*(last-origin)
-            if spins is not None:
-                moved = up*within+states-bands*gaussian_step(places(first))
-                states = torch.where(aligned[..., None], moved, states)
-                floor = torch.where(aligned, .5*background, floor)
-                number = torch.where(aligned, .5*moment-(moved*gaussian_step(-neutral)).sum(-1)*w, number)
-            return states, floor, number, (states*thermal_fill(-neutral*w, w, thermal)[2]).sum(-1)*w**2
-
-        def filled(delta, states, floor, number, integral, start):
+        def occupied(delta, atoms=None):
+            held, start, base, count, area = (x[:, :atoms] for x in (states, neutral, floor, number, integral))
             empty, density, ramp = thermal_fill(-(start*w+delta[..., None]), w, thermal)
-            return ((states*empty).sum(-1)*w+number-floor*delta, (states*density).sum(-1)+floor,
-                    integral-(states*ramp).sum(-1)*w**2+(number-.5*floor*delta)*delta)
-
-        filling = [site(side, middle, middle) for side in (0, 1)]
-        if skipped is not None:
-            # A level holds two electrons, or one of a spin that has a Fermi level of its own. Levels are counted from
-            # the Fermi level of the ground state. With a fixed total moment the last electron of the spin up is the
-            # (1-beyond)-th above it and the first hole of the spin down the (1-beyond)-th below it: these come first
-            pair, beyond = 2.-1.*aligned, 0.
-            if spins is not None:
-                beyond = aligned*((filled(ground, *filling[1], neutral)[0]*mask).sum(-1, keepdim=True)
-                                  - total.nan_to_num()+1.)
-            for side, sign in enumerate((1, -1)):
-                passed = skipped[:, side:side+1]
-                first, last = (sign*mask[..., None]*self.edges(
-                    sides[side], middle, opening, mask, torch.cat((0.*passed, passed), 1)-beyond, pair, -sign,
-                    splitting)[:, None]).unbind(-1)
-                first = aligned*first
-                last = torch.where(passed > 0., last, first)
-                states, floor, number, integral = site(side, middle+first, middle+last)
-                more, _, rest = (new-old for new, old in zip(
-                    filled(ground+first, states, floor, number, integral, neutral),
-                    filled(ground+first, *filling[side], neutral)))
-                filling[side] = states, floor, number-more, integral-rest+more*(ground+first)
-
-        def occupied(delta, side=0, atoms=None):
-            return filled(delta, *(x[:, :atoms] for x in (*filling[side], neutral)))
+            return ((held*empty).sum(-1)*w+count-base*delta, (held*density).sum(-1)+base,
+                    area-(held*ramp).sum(-1)*w**2+(count-.5*base*delta)*delta)
         return occupied
 
     def closed(self, bands, shells=1.):
@@ -387,16 +347,6 @@ class AtomicResponse(nn.Module):
         ends = torch.zeros_like(self.dos_centers)
         ends[[0, -1]] = shells*CLOSED_SHELL/self.dos_width
         return bands+ends
-
-    def edges(self, coefficients, level, opening, mask, skipped, pair, direction, splitting=None):
-        """Distances (cells, n) from level, up (direction 1) or down (-1), to the edges between the first skipped
-        (cells, n) levels of a cell and the next one: halfway between the middles of the last level skipped and of the
-        next. pair electrons fill a level, and its middle is where half of them are passed, smooth in the states."""
-        steps = len(self.dos_centers)-1
-        taken = self.electrons(coefficients, level, opening, torch.zeros_like(level), steps, splitting)*mask[..., None]
-        passed = ((taken if direction > 0 else -taken.flip(-1)).sum(1)/pair)[:, None]-skipped[..., None]
-        ahead = 1.-.5*(gaussian_step((passed-.5)/LEVEL_WIDTH)+gaussian_step((passed+.5)/LEVEL_WIDTH))
-        return self.dos_width*(ahead.sum(-1)-steps-.5)
 
     def conduction_extent(self, attrs, width):
         """What the squared width (A^2) of the charge of the conduction states of every atom has above width^2, that

@@ -326,7 +326,8 @@ def get_param_options(model, args):
     if args.model == "PotentialResponse":
         # weight decay on the maps of the response, not on its levels and offsets
         groups = {"response": [], "response_references": []}
-        for part in filter(None, (model.response, model.hybridization, model.exchange, model.hubbard)):
+        for part in filter(None, (model.response, model.hybridization, model.exchange, model.hubbard,
+                                  model.excitations)):
             for name, p in part.named_parameters():
                 groups["response" if name.endswith("weight") and p.ndim >= 2 else "response_references"].append(p)
         for group, params in groups.items():
@@ -377,7 +378,8 @@ def get_param_rates(model, args):
     clusters, 30 meV/atom against 0.4 meV/atom). With fan_in_rates their weights step at 1/n of the rate, so that every
     output of the response moves per step like its bias (the maximal-update rule of Adam). This holds levels that no
     label holds, in training sets of energies and forces. Level, density and potential labels hold them, and need the
-    full rate to correct the formal charges of an oxide.
+    full rate to correct the formal charges of an oxide. The energies of the excited states (Excitations) are readouts
+    like those of MACE and step at their rate.
     """
     if args.model != "PotentialResponse" or not args.fan_in_rates:
         return {}

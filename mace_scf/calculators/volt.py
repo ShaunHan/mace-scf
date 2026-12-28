@@ -190,11 +190,7 @@ class MACEVoltCalculator(Calculator):
                 moments = [self.ground_moments(self.atoms)]
             self.last_start = start
         self.results = self.evaluate([self.atoms], moments)[0]
-        if self.atoms.info.get(self.keyspec.info_keys['excited_state'], 1) > 1:
-            # which levels a higher state takes can depend on the start: it is the same in every step
-            self.last_moments = moments and moments[0]
-        else:
-            self.last_moments = self.results.get('relaxed_moments')
+        self.last_moments = self.results.get('relaxed_moments')
 
     def ground_moments(self, atoms):
         """The moments of the ground state of the atoms, which their states start from."""

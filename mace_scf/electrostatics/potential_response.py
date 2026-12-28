@@ -15,6 +15,7 @@ from torch.nn import functional as F
 from .atomic_response import (ENERGY_RANGE, ENERGY_ROOM, INSULATING_LEVEL_RANGE, RESOLUTION, AtomicResponse,
                               gaussian_step, thermal_widths)
 from .exchange import Exchange, SpinResponse, largest, self_consistent, splitting_of, starting_states
+from .excitations import Excitations
 from .fourier_space import (FORM_FACTOR_GRID, FourierSpace, amplitude_spectrum, coefficient_contributions,
                             component_orders, conduction_density, conduction_projection, moment_projection,
                             point_modes, upstream_basis)
@@ -51,21 +52,6 @@ def screen_moments(kernel, total, response, d0, size):
     y, z = solved[..., :size], solved[..., size]
     t_q = t_q-(k_qh@d0[..., None]).squeeze(-1)-(coupling.transpose(1, 2)@z[..., None]).squeeze(-1)
     return k_qq-coupling.transpose(1, 2)@y, t_q, (root, y, z)
-
-
-def repeated(values, times):
-    return values.detach().repeat(times, *[1]*(values.ndim-1))
-
-
-def copies(data, times):
-    """The frames of a batch several times, one copy of the batch after the other."""
-    atoms, frames = len(data['batch']), len(data['ptr'])-1
-    copy = torch.arange(times, device=data['batch'].device)[:, None]
-    many = {key: repeated(values, times) for key, values in data.items() if torch.is_tensor(values) and values.ndim}
-    many['edge_index'] = (data['edge_index'][:, None]+atoms*copy).flatten(1)
-    many['batch'] = (data['batch']+frames*copy).flatten()
-    many['ptr'] = torch.cat((data['ptr'][:1], (data['ptr'][1:]+atoms*copy).flatten()))
-    return many
 
 
 def screened_moments(charges, d0, screening):
@@ -115,13 +101,14 @@ class PotentialResponse(ScaleShiftMACE):
     as wide as their elements make them. With excitation_opening, the band opening of an excited atom grows with the
     holes and the electrons that it holds (minimum).
 
-    An electronic state of a frame is an occupation of these bands. The state number excited_state of the excited
-    electrons leaves out the levels next to the Fermi level (higher_states): S1, S2, ... of a molecule. With exchange,
-    the moments of the atoms are variables of the energy beside the charges, and at its minima, the magnetic states of
-    the frame, they are the moments of the bands that their exchange field splits (Exchange, SpinResponse). The moments
-    that a frame starts from (initial_magmoms) select the minimum. total_magnetic_moment holds the electrons of the spin
-    up minus those of the spin down fixed: 2 for T1 of a molecule, with excited_state = 2, 3, ... for T2, T3, ... With
-    hubbard_u, the U of DFT+U is an input of every atom (HubbardU)."""
+    An electronic state of a frame is an occupation of these bands. With excited_states, the number of the states that
+    the training data tell apart, the excited electrons of a frame and their holes have the states S1, S2, ... of a
+    molecule, excited_state = 1, 2, ... (Excitations). With exchange, the moments of the atoms are variables of the
+    energy beside the charges, and at its minima, the magnetic states of the frame, they are the moments of the bands
+    that their exchange field splits (Exchange, SpinResponse). The moments that a frame starts from (initial_magmoms)
+    select the minimum. total_magnetic_moment holds the electrons of the spin up minus those of the spin down fixed: 2
+    for the triplets of a molecule, with excited_state = 1, 2, ... for T1, T2, ... With hubbard_u, the U of DFT+U is an
+    input of every atom (HubbardU)."""
 
     newton_steps, newton_tolerance = 200, 1.e-6
     # how the linear equations of the Newton steps of the minimum are solved. 'direct': by factorizing the matrix of
@@ -146,7 +133,7 @@ class PotentialResponse(ScaleShiftMACE):
                  short_range_potential=True, energy_range=ENERGY_RANGE, smearing_width=RESOLUTION,
                  band_edge_density=None, max_l=1, completion_max_l=None, spin_polarized=False, vector_layers=None,
                  atomic_formal_charges=None, hybridization=False, bloch_length=BLOCH_LENGTH,
-                 excitation_opening=False, exchange=False, hubbard_u=False, **kwargs):
+                 excitation_opening=False, exchange=False, hubbard_u=False, excited_states=0, **kwargs):
         super().__init__(keep_last_layer_irreps=True, **kwargs)
         irreps = o3.Irreps(str(self.products[0].linear.irreps_out))
         # the response reads the scalars and vectors; higher irreps of the backbone (2e, ...) feed its energy alone
@@ -181,6 +168,7 @@ class PotentialResponse(ScaleShiftMACE):
         self.exchange = Exchange(float(self.r_max), num_elements, self.response.chemical_scalar.out_features) \
             if exchange else None
         self.hubbard = HubbardU(self.atomic_numbers.tolist(), irreps.count('0e')) if hubbard_u else None
+        self.excitations = Excitations(irreps.count('0e'), excited_states, triplets=exchange) if excited_states else None
         # the states of bonded atoms hybridize through orbitals up to the order of the moments, s and p
         self.hybridization = Hybridization(float(self.r_max), self.atomic_numbers.tolist(),
                                            self.response.chemical_scalar.out_features,
@@ -249,7 +237,7 @@ class PotentialResponse(ScaleShiftMACE):
                                  for feats, slices in zip(node_feats_list, self.feature_slices)])
         return node_energy, torch.cat(scalars, -1), torch.cat(vectors, -2)
 
-    def promoted(self, response, space, level, charge, formal, reach, thermal, electrons, skipped, moment, spins):
+    def promoted(self, response, space, level, charge, formal, reach, thermal, electrons, moment, spins):
         """The electrons of the excited frames, or of the frames that hold their total moment, that have a Fermi level
         of their own, from the levels level of the ground state: the function of AtomicResponse.promotion, the excited
         frames, the sites that these electrons fill, their number on every atom in the ground state and in all, what
@@ -259,8 +247,8 @@ class PotentialResponse(ScaleShiftMACE):
         origin = self.response.origin(bias, band_offset)*mask
         # the electrons of the spin up of a frame that holds its total moment, beyond half of the neutral atoms'
         total = None if moment is None else .5*(moment+formal-charge)
-        occupied = self.response.promotion(coefficients, opening, background, origin, level, mask, splitting, reach,
-                                           thermal, skipped, None if moment is None else (*spins, total[:, None]))
+        occupied = self.response.promotion(coefficients, opening, background, origin, level, splitting, reach, thermal,
+                                           None if moment is None else (*spins, aligned))
         excited = aligned if electrons is None else (electrons != 0.)[:, None]
         if aligned is not None:
             excited = excited | aligned
@@ -277,12 +265,13 @@ class PotentialResponse(ScaleShiftMACE):
             extent, growth = extent*~aligned, None if growth is None else growth*~aligned
         return occupied, excited, held, resting, carriers, extent, growth
 
-    def minimum(self, response, space, charge, reach=None, thermal=None, electrons=None, skipped=None, moment=None,
-                spins=None, training=False):
+    def minimum(self, response, space, charge, reach=None, thermal=None, electrons=None, moment=None, spins=None,
+                training=False):
         """Minimum of the energy of the responses at total charge charge, by damped Newton steps on its concave dual
         D(p, mu) = -p.Kp/2 - mu Q - sum_i A_i(b_i + v_i - (Kp)_i - mu). Returns the state, the energy of the response,
-        the levels of the atoms and, of an excited state, their ground levels with the splitting and (of a fixed total
-        moment) the moment of every atom, and the charges of the conduction states.
+        the levels of the atoms and, of an excited state, their ground levels with the splitting, (of a fixed total
+        moment) the moment and the pairs of an electron and a hole of every atom, and the charges of the conduction
+        states.
 
         With reach, the states of an atom further than reach (eV) from its neutral level keep the electrons of
         the neutral atom: the deep bands of an insulating atom stay closed, the states near the neutral level of every
@@ -304,10 +293,9 @@ class PotentialResponse(ScaleShiftMACE):
         g n_i/2 higher, and the energy gains sum_i g n_i^2/4, convex in the charges of the two sites of the atom. It
         vanishes with X: the ground state does not feel it.
 
-        With skipped (cells, 2), a higher excited state, whose holes and electrons skip as many levels below and above
-        the Fermi level. With moment (cells,), NaN where it is free, the total moment M (Bohr magnetons) of a frame is
-        fixed: the electrons of the spin up (spins, AtomicResponse.promotion), (N + M)/2 of N, have a Fermi level of
-        their own in place of the conduction states, and gap is its distance from that of the spin down.
+        With moment (cells,), NaN where it is free, the total moment M (Bohr magnetons) of a frame is fixed: the
+        electrons of the spin up (spins, AtomicResponse.promotion), (N + M)/2 of N, have a Fermi level of their own in
+        place of the conduction states, and gap is its distance from that of the spin down.
         """
         bias, dd_dE, coefficients, d0, amplitudes, band_offset, opening, splitting, background = response
         mask, size, count = space.present, space.size, space.num_moments
@@ -337,7 +325,7 @@ class PotentialResponse(ScaleShiftMACE):
             if gap is None:
                 return formal+dq, states
             resting, resting_states, _ = occupied(delta[:, :size])
-            filled, filled_states, _ = occupied(delta[:, size:]-gap[:, None], 1, held.shape[1])
+            filled, filled_states, _ = occupied(delta[:, size:]-gap[:, None], held.shape[1])
             return (torch.cat((formal+dq+resting*excited, -filled*held), 1),
                     torch.cat((states-resting_states*excited, filled_states*held), 1), (filled*held).sum(-1))
 
@@ -350,7 +338,7 @@ class PotentialResponse(ScaleShiftMACE):
             if gap is None:
                 return energy
             return torch.cat((energy+occupied(level)[2]*excited,
-                              -occupied(delta[:, size:]-gap[:, None], 1, held.shape[1])[2]*held), 1)
+                              -occupied(delta[:, size:]-gap[:, None], held.shape[1])[2]*held), 1)
 
         def dual(p, mu, kp, gap=None):
             delta = (base-kp-mu[:, None])*mask
@@ -414,17 +402,17 @@ class PotentialResponse(ScaleShiftMACE):
             p, mu = space.solutions.get('ground') or linearized(torch.zeros_like(mask))[:2]
             p, mu, kp, gap = ascend(p, mu)
             space.solutions['ground'] = p, mu
-        # an excited state uses the levels of its ground state beyond the stationary energy: the forces of the forces
-        # need their second derivatives
-        charges, mu, gap, level = settled(p, mu, kp, gap, 2 if training and (
-            electrons is not None or moment is not None) else 1)
+        # an excited state uses the levels of its ground state beyond the stationary energy, and its own charges for
+        # the energies of its states: the forces of the forces need their second derivatives
+        orders = 2 if training and (electrons is not None or moment is not None) else 1
+        charges, mu, gap, level = settled(p, mu, kp, gap, orders)
         sites, excitation, wide, growth = size, None, None, None
         if electrons is not None or moment is not None:
             # the conduction states are those the ground state leaves empty, on the atoms of the excited cells; the
             # excited state starts from the ground state
             ground = level
             occupied, excited, held, resting, carriers, extent, growth = self.promoted(
-                response, space, level, charge, formal.sum(-1), reach, thermal, electrons, skipped, moment, spins)
+                response, space, level, charge, formal.sum(-1), reach, thermal, electrons, moment, spins)
             states = held.shape[1]
             sites, conducting = size+states, torch.cat((torch.zeros_like(mask), held), 1)
             cross, own, drive_c = space.conduction_states(extent, held)
@@ -435,10 +423,11 @@ class PotentialResponse(ScaleShiftMACE):
             kernel = sited(sited(kernel.transpose(1, 2), cross.transpose(1, 2)).transpose(1, 2),
                            sited(cross, own).transpose(1, 2))
             drive, applied = sited(drive, drive_c), sited(applied, conduction_projection(spectrum, space))
+            # the carriers of an atom are the charge of its states less that of its conduction states, beyond those of
+            # the ground state (before)
+            before = torch.cat((charges+resting, -resting[:, :states]), 1)
             if growth is not None:
-                # the band opening grows with the carriers of every atom: the charge of its states less that of its
-                # conduction states (pair), beyond those of the ground state (before)
-                before = torch.cat((charges+resting, -resting[:, :states]), 1)
+                # the band opening grows with the carriers of every atom (pair)
                 each = torch.eye(states, dtype=mask.dtype, device=mask.device)
                 pair = torch.cat((F.pad(each, (0, size-states)), -each), 1)
                 wider = (pair.t()*.5*growth[:, None])@pair
@@ -453,12 +442,8 @@ class PotentialResponse(ScaleShiftMACE):
                 p, mu, kp, gap = ascend(*space.solutions.get('state') or (
                     torch.cat((p+resting, -resting[:, :states]), 1), mu, torch.zeros_like(mu)))
                 space.solutions['state'] = p, mu, gap
-            charges, mu, gap, level = settled(p, mu, kp, gap)
-            wide = charges[:, size:]
-            # the splitting of every atom, from its level to that of its conduction states, and with a fixed total
-            # moment its electrons of the spin up less those of the spin down
-            excitation = (ground, F.pad((level[:, :states]-level[:, size:]+gap[:, None])*held, (0, size-states)),
-                          charges[:, :size]-formal-F.pad(wide, (0, size-states)))
+            charges, mu, gap, level = settled(p, mu, kp, gap, 1 if getattr(self, 'excitations', None) is None else orders)
+            excitation, wide = self.excited(charges, before, level, gap, ground, formal, held, moment), charges[:, size:]
         moments = charges if screening is None else torch.cat((charges, screened_moments(charges, d0, screening)), -1)
         field = applied+drive-(kernel@moments[..., None]).squeeze(-1)
         energy = ((charges*level-energy_at(level, gap)-bias*charges).sum(-1)
@@ -466,11 +451,27 @@ class PotentialResponse(ScaleShiftMACE):
         if gap is not None:
             energy = energy+gap*carriers
         if growth is not None:
-            moved = charges-before
-            energy = energy+.25*(growth*(moved[:, :states]-moved[:, size:]).square()).sum(-1)
+            energy = energy+(growth*excitation[3][:, :states].square()).sum(-1)
         atoms = moments if wide is None else torch.cat((moments[:, :size], moments[:, sites:]), 1)
         state = torch.cat((atoms.reshape(len(atoms), count, size).transpose(1, 2), amplitudes), -1)
         return state, energy, level[:, :size], excitation, wide
+
+    @staticmethod
+    def excited(charges, before, level, gap, ground, formal, held, moment):
+        """What an excited state gives of every atom, from the charges of its sites, those that they have in the ground
+        state and their levels: its ground level, the splitting from its level to that of its conduction states, its
+        electrons of the spin up less those of the spin down (with a fixed total moment), and the pairs of an electron
+        and a hole that it holds, half of its carriers or of its moment."""
+        size, states = ground.shape[1], held.shape[1]
+
+        def pad(values):
+            return F.pad(values, (0, size-states))
+        splitting = pad((level[:, :states]-level[:, size:]+gap[:, None])*held)
+        spins, moved = charges[:, :size]-formal-pad(charges[:, size:]), charges-before
+        pairs = .5*(moved[:, :size]-pad(moved[:, size:]))
+        if moment is not None:
+            pairs = torch.where(moment.isnan()[:, None], pairs, .5*moment.sign()[:, None]*spins)
+        return ground, splitting, spins, pairs
 
     def hybridized(self, chemical, response, level, space, data, ctx, training):
         """Energy that the orbitals of the atoms gain from hybridizing with those of bonded atoms, at the levels of the
@@ -482,31 +483,11 @@ class PotentialResponse(ScaleShiftMACE):
         return self.hybridization(chemical, space.attrs, space, data['edge_index'], ctx.vectors, ctx.lengths,
                                   data['unit_shifts'], band, place, w, training, self.hybridization_solver)
 
-    def higher_states(self, data, features, index, **options):
-        """The index-th excited state (cells,) of every cell: the levels (cells, 2) that it skips below and above the
-        Fermi level, and its moments. features is what the backbone gives for the atoms.
-
-        An excited state of a molecule has a hole in its k-th level below the Fermi level and an electron in its l-th
-        level above it: k = l = 1 in the first, and the others follow by their energy. A pair lies above the k l - 1
-        pairs of levels nearer to the Fermi level: only those with k l <= index are solved, as one batch of copies."""
-        top, batch = int(index.max()), data['batch']
-        pairs = index.new_tensor([(k, l) for k in range(1, top+1) for l in range(1, top+1) if 1 < k*l <= top])
-        # a cell whose state lies below a pair stays in its first state
-        skipped = (pairs[:, None]-1.)*(pairs.prod(-1)[:, None] <= index)[..., None]
-        states = self.forward({**copies(data, len(pairs)), 'skipped_levels': skipped.flatten(0, 1),
-                               'features': [repeated(values, len(pairs)) for values in features]}, **options)
-        energies = states['energy'].reshape(len(pairs), -1).masked_fill(skipped.sum(-1) == 0., float('inf'))
-        chosen = energies.argsort(0).gather(0, (index-2).clamp(min=0)[None])[0]
-        moments = states['relaxed_moments']
-        if moments is not None:
-            atoms = torch.arange(len(batch), device=batch.device)
-            moments = moments.reshape(len(pairs), len(batch), -1)[chosen[batch], atoms]
-        return skipped[chosen, torch.arange(len(index), device=index.device)], moments
-
     def relaxed_moments(self, energy_of, coupling, moments, total, data, training, relax):
-        """The moments (atoms, components) of the state that every frame has from its start moments, and its energy: the
-        minimum where they are those of the split bands (self_consistent). energy_of gives the energy at an exchange
-        field. A fixed total moment without moments of the atoms starts spread over them.
+        """The moments (atoms, components) of the state that every frame has from its start moments, the minimum where
+        they are those of the split bands (self_consistent), or without relax the start moments. energy_of gives the
+        energy at an exchange field. A fixed total moment without moments of the atoms starts spread over them, and
+        these always relax.
 
         The labels of a training frame are those of the state of DFT. Its moments take a few steps from those of DFT to
         those of the bands, which teach the model that this state is such a minimum, and stay at those of DFT where
@@ -520,22 +501,21 @@ class PotentialResponse(ScaleShiftMACE):
                 energy = energy_of(field)
                 answer = -2.*torch.autograd.grad(energy.sum(), field)[0]
             return energy.detach()+scatter_sum(coupling.energy(moments), batch, dim=0, dim_size=graphs), answer
-        if not relax:
-            return moments, evaluate(moments)[0]
-        start, steps = moments, batch.new_full((graphs,), TRAINING_STEPS if training else 200)
+        start, steps = moments, batch.new_full((graphs,), relax*(TRAINING_STEPS if training else 200))
         if total is not None:
             spread = (largest(moments, batch, graphs) < 1.e-3)*total.nan_to_num()/data['ptr'].diff()
             start = torch.cat((moments[:, :-1], moments[:, -1:]+spread[batch][:, None]), 1)
-            if training:
-                steps = torch.where(spread == 0., steps, TOTAL_STEPS)
-        relaxed, energy, change = self_consistent(evaluate, coupling, start, batch, graphs, steps)
+            steps = torch.where(spread == 0., steps, TOTAL_STEPS if training else 200)
+        if not bool(steps.any()):
+            return start
+        relaxed, _, change = self_consistent(evaluate, coupling, start, batch, graphs, steps)
         if training:
             held = (data['magnetic_forces_weight'] > 0.) | (data['fourier_magnetization_density_weight'] > 0.) & (
                 largest(relaxed-start, batch, graphs) > TRAINING_REACH)
             relaxed = torch.where(held[batch][:, None], start, relaxed)
-        elif change > 1.e-3:
+        elif relax and change > 1.e-3:
             logging.warning(f'Self-consistent moments stopped with a change of {change:.1e} Bohr magnetons')
-        return relaxed, energy
+        return relaxed
 
     def forward(self, data, training=False, compute_force=True, compute_virials=False, compute_stress=False,
                 return_band_properties=False, dos=False, insulating_atom_charge_constraint=False,
@@ -552,7 +532,7 @@ class PotentialResponse(ScaleShiftMACE):
             # electrons promoted to the conduction states, of an excited state
             electrons = data.get('excited_electrons')
             if electrons is not None and bool((electrons != 0.).any()):
-                electrons = electrons.reshape(-1).clone().requires_grad_(True)
+                data['excited_electrons'] = electrons = electrons.reshape(-1).clone().requires_grad_(True)
             else:
                 electrons = None
             # the total moment of the frames that hold it fixed, NaN in the others
@@ -562,24 +542,24 @@ class PotentialResponse(ScaleShiftMACE):
                 raise ValueError('total_magnetic_moment needs a model with exchange, whose energy knows the spins')
             ctx = prepare_graph(data)
             positions, batch = ctx.positions, data['batch']
-            features = data.get('features') or self.backbone(data, ctx)
-            node_energy, scalars, vectors = features
+            node_energy, scalars, vectors = self.backbone(data, ctx)
             iterative = self.newton_linear_solver == 'iterative'
             if not iterative and self.newton_linear_solver != 'direct':
                 raise ValueError(f'newton_linear_solver is direct or iterative, not {self.newton_linear_solver}')
             space = FourierSpace(self, data, positions, mesh=iterative and {
                 'auto': 'auto', 'mesh': True, 'tables': False}[self.structure_factors])
-            chemical, vector = self.response.features(space.pack(scalars), space.pack(vectors))
+            scalars, vectors = self.response.normalized(space.pack(scalars), space.pack(vectors))
+            chemical, vector = self.response.features(scalars, vectors)
             reach = insulating_level_range if insulating_atom_charge_constraint else None
             # the states fill with the Fermi-Dirac function at the electronic temperature (K) of each frame
             temperature, thermal = data.get('electronic_temperature'), None
             if temperature is not None and bool((temperature > 0.).any()):
                 thermal = thermal_widths(self.response.dos_width, temperature.reshape(-1, 1).to(space.volume))
 
-            def solved(field, skipped, final=False):
-                """The minimum over the charges at the exchange field of the atoms and with the skipped levels: its
-                energy without that of the backbone and the exchange, and of the final state also the response and
-                what the state gives."""
+            def solved(field, final=False):
+                """The minimum over the charges at the exchange field of the atoms and the state above it: its energy
+                without that of the backbone and the exchange, and of the final state also the response and what the
+                state gives."""
                 spins, polarization = None, 0.
                 if field is None:
                     response = self.response(chemical, vector, space.attrs, space.present)
@@ -588,51 +568,41 @@ class PotentialResponse(ScaleShiftMACE):
                         chemical, vector, space.attrs, space.present, alone,
                         *map(space.pack, (splitting_of(field), coupling.environment(field))))
                     polarization = polarization.sum(-1)
-                minimum = functools.partial(iterative_minimum, self, consumed=self.hybridization is not None) \
-                    if iterative else self.minimum
-                filled = response if field is None and skipped is None else (
+                minimum = functools.partial(iterative_minimum, self, consumed=(
+                    self.hybridization is not None or excitations is not None)) if iterative else self.minimum
+                filled = response if field is None else (
                     *response[:2], self.response.closed(response[2]), *response[3:])
                 state, energy, level, excitation, wide = minimum(
                     filled, space, charge.to(space.volume), reach, thermal,
-                    None if electrons is None else electrons.to(space.volume), skipped, total, spins,
-                    training and final)
+                    None if electrons is None else electrons.to(space.volume), total, spins, training and final)
                 electrostatic, observed = self.observe(space, state, positions, charge, wide, final)
                 energy = energy+electrostatic+polarization
                 if self.hybridization is not None:
                     # the orbitals of an excited state hybridize as those of its ground state
                     energy = energy+self.hybridized(chemical, response, level if excitation is None else excitation[0],
                                                     space, data, ctx, training and final)
+                if excitations is not None and excitation is not None:
+                    energy = energy+excitations(matrices, excitation[3], number, total)
                 return energy, response, level, excitation, observed
-
-            def relaxed(skipped):
-                """The moments and the energy of the state of every frame that skips these levels."""
-                if exchange is None:
-                    return None, solved(None, skipped)[0].detach()
-                return self.relaxed_moments(lambda field: solved(field, skipped)[0], coupling, moments, total, data,
-                                            training, relax_moments)
+            excitations, number = getattr(self, 'excitations', None), data['excited_state'].reshape(-1).long()
+            if int(number.max()) > (1 if excitations is None else excitations.num_states):
+                raise ValueError(f'excited_state = {int(number.max())} needs a model trained on this state')
+            matrices = None if excitations is None else excitations.matrices(scalars)
             coupling = alone = moments = field = None
-            index, skipped = data.get('excited_state'), data.get('skipped_levels')
             if exchange is not None:
                 coupling = exchange(space.unpack(chemical), data['node_attrs'], ctx.lengths, data['edge_index'],
                                     None if self.hubbard is None else data['hubbard_u'])
                 alone = self.response.alone(chemical, vector, space.attrs, space.present,
                                             space.pack(coupling.own*coupling.mean_moments))
                 moments = data['initial_magmoms'].reshape(len(positions), -1).to(space.volume)
-            if skipped is not None:
-                # a candidate of higher_states
-                return dict(zip(('relaxed_moments', 'energy'), relaxed(skipped)))
-            if index is not None and bool((index > 1.).any()):
-                skipped, moments = self.higher_states(
-                    data, features, index.reshape(-1).long(), training=training, relax_moments=relax_moments,
-                    insulating_atom_charge_constraint=insulating_atom_charge_constraint,
-                    insulating_level_range=insulating_level_range)
-            elif exchange is not None:
-                moments, _ = relaxed(None)
-            if exchange is not None:
+                moments = self.relaxed_moments(lambda field: solved(field)[0], coupling, moments, total, data, training,
+                                               relax_moments)
                 field = coupling.field(moments.requires_grad_(True))
-            energy, response, level, excitation, observed = solved(field, skipped, True)
+            energy, response, level, excitation, observed = solved(field, True)
             atoms = node_energy if exchange is None else node_energy+coupling.energy(moments)
             energy = energy+scatter_sum(atoms, batch, dim=0, dim_size=len(space.counts))
+            if excitations is not None:
+                energy = energy+excitations.counts(data)@excitations.zeros
             inputs = {'charge': charge, 'counter': counter, 'positions': positions if compute_force else None,
                       'electrons': electrons, 'moments': moments, 'field': field}
             inputs = {name: value for name, value in inputs.items() if value is not None}
