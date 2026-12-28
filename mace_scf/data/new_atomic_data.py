@@ -62,8 +62,26 @@ def applied_sawtooth(cell, pbc, external_field):
     return 0.5 * float(np.ravel(external_field) @ normal) * float(cell[axis] @ normal)
 
 
+def point_moments(modes, cell, positions, width=1.0):
+    """The moments (Bohr magnetons) of the atoms whose magnetization density, a point at every atom, lies closest to a
+    label, the FFT modes (2, nx, ny, nz) of the magnetization density of DFT: a least-squares fit of the total moment
+    and of the density smeared by width (A), the fourier_magnetization_density loss at its default width."""
+    values = (modes[0] + 1j * modes[1]).ravel() / np.prod(modes.shape[1:]) * abs(np.linalg.det(cell))
+    order = np.stack(np.meshgrid(*[np.rint(np.fft.fftfreq(n) * n) for n in modes.shape[1:]], indexing="ij"), -1)
+    waves = 2 * pi * order.reshape(-1, 3) @ np.linalg.inv(cell).T
+    weight = np.exp(-0.5 * width**2 * np.square(waves).sum(-1))
+    near = weight > 1e-4
+    phase = weight[near, None] * np.exp(-1j * waves[near] @ positions.T)
+    target = weight[near] * values[near]
+    matrix = (phase.conj().T @ phase).real
+    matrix += 1e-4 * np.diag(matrix).max() * np.eye(len(matrix))
+    return np.linalg.solve(matrix, (phase.conj().T @ target).real)
+
+
 # eV: the spacing of the energies of a density of states label, DOS_STEP of scripts/collect_vasp_data.py.
 DOS_STEP = 0.05
+# Bohr magnetons: a run whose atoms have no larger moment is nonmagnetic.
+NONMAGNETIC = 0.01
 
 VOLT_KEYS = (
     "vacuum_potential",
@@ -91,6 +109,12 @@ VOLT_KEYS = (
     "quasi_fermi_level_splitting",
     "quasi_fermi_level_splitting_weight",
     "electronic_temperature",
+    "excited_state",
+    "total_magnetic_moment",
+    "initial_magmoms",
+    "magnetic_forces",
+    "magnetic_forces_weight",
+    "hubbard_u",
 )
 
 
@@ -132,6 +156,12 @@ class ExtAtomicData(AtomicData):
     quasi_fermi_level_splitting: torch.Tensor
     quasi_fermi_level_splitting_weight: torch.Tensor
     electronic_temperature: torch.Tensor  # K, of the Fermi-Dirac filling of the states: a setting, not a label
+    excited_state: torch.Tensor  # the n of the n-th excited state, of a frame with excited_electrons
+    total_magnetic_moment: torch.Tensor  # Bohr magnetons, held fixed: a setting, not a label; NaN: free
+    initial_magmoms: torch.Tensor  # moments (Bohr magnetons) of the atoms that the state of the frame starts from
+    magnetic_forces: torch.Tensor  # -dE/dm (eV per Bohr magneton) of DFT at constrained moments, the initial_magmoms
+    magnetic_forces_weight: torch.Tensor
+    hubbard_u: torch.Tensor  # U - J (eV) of every atom, 0 without +U, NaN: by its neighbours; a setting, not a label
 
     def __init__(
         self,
@@ -383,11 +413,28 @@ class ExtAtomicData(AtomicData):
             return (torch.as_tensor(value, dtype=torch.float32).reshape(-1), torch.tensor(value.shape, dtype=torch.long),
                     torch.as_tensor(DOS_STEP * np.arange(-n, n + 1), dtype=torch.float32))
 
+        def atomic(name, *shape):
+            # one row of this shape per atom, zeros without the array
+            value = config.properties.get(name)
+            value = np.zeros((num_atoms, *shape)) if value is None else np.asarray(value, dtype=float)
+            if value.shape != (num_atoms, *shape):
+                raise ValueError(f"{name} has the shape {value.shape}, not {(num_atoms, *shape)}")
+            return torch.tensor(value, dtype=torch.get_default_dtype())
+
         dos, dos_shape, dos_energy = projected("dos")
         fourier_density, fourier_density_shape = fourier("fourier_density")
         fourier_potential, fourier_potential_shape = fourier("fourier_potential")
         # the magnetization density of spin-polarized DFT, spin-up minus spin-down electrons
         fourier_magnetization_density, fourier_magnetization_density_shape = fourier("fourier_magnetization_density")
+        # the magnetic state of a training frame is that of its magnetization density, whichever DFT has found
+        density = config.properties.get("fourier_magnetization_density")
+        if density is not None and config.properties.get("magnetic_forces") is None:
+            moments = point_moments(np.asarray(density, dtype=float), np.asarray(config.cell, dtype=float),
+                                    np.asarray(config.positions))
+            # where no atom has a moment it is the nonmagnetic state, exactly
+            config.properties["initial_magmoms"] = moments * (np.abs(moments).max() > NONMAGNETIC)
+        # collinear moments are numbers, others vectors
+        components = (3,) if np.ndim(config.properties.get("initial_magmoms")) == 2 else ()
         volt = dict(
             # field-free: the vacuum potential of the charges, without the applied sawtooth
             vacuum_potential=label("vacuum_potential", 0.0) - applied_sawtooth(config.cell, config.pbc, external_field),
@@ -415,7 +462,20 @@ class ExtAtomicData(AtomicData):
             quasi_fermi_level_splitting=label("quasi_fermi_level_splitting", 0.0),
             quasi_fermi_level_splitting_weight=weight("quasi_fermi_level_splitting"),
             electronic_temperature=label("electronic_temperature", 0.0),
+            excited_state=label("excited_state", 1.0),
+            total_magnetic_moment=label("total_magnetic_moment", float("nan")),
+            initial_magmoms=atomic("initial_magmoms", *components),
+            magnetic_forces=atomic("magnetic_forces", *components),
+            magnetic_forces_weight=weight("magnetic_forces"),
+            hubbard_u=atomic("hubbard_u"),
         )
+        total, promoted = float(volt["total_magnetic_moment"]), float(volt["excited_electrons"]) != 0.0
+        if abs(total) > 0.0 and promoted or float(volt["excited_state"]) > 1.0 and not promoted and np.isnan(total):
+            raise ValueError("The states are those of the spin of the ground state with excited_electrons = 1, S1, or "
+                             "those of a total moment with total_magnetic_moment alone, 2 for T1; excited_state = 2, "
+                             "3, ... is the next one of either, S2 or T2")
+        if promoted:
+            volt["total_magnetic_moment"] = torch.full_like(volt["total_magnetic_moment"], float("nan"))
         return cls(
             **volt,
             edge_index=atomic_data.edge_index,

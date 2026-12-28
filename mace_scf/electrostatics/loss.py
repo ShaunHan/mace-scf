@@ -278,6 +278,15 @@ def weighted_mean_squared_error_quasi_fermi_level_splitting(ref: Batch, pred: Te
     return torch.mean(configs_weight * torch.square(0.5 * excited_electrons * error / num_atoms))
 
 
+def mean_squared_error_magnetic_forces(ref: Batch, pred: TensorDict) -> torch.Tensor:
+    # magnetic_forces: [n_atoms, ] or [n_atoms, 3], -dE/dm at the constrained moments of DFT
+    if pred.get("magnetic_forces") is None:
+        return ref.weight.new_zeros(())
+    configs_weight = (ref.weight * ref.magnetic_forces_weight)[ref.batch]  # [n_atoms, ]
+    error = (ref["magnetic_forces"] - pred["magnetic_forces"]).reshape(len(configs_weight), -1)
+    return torch.mean(configs_weight[:, None] * torch.square(error))
+
+
 def label_electrons(ref: Batch, energies: torch.Tensor, width: float):
     """States of every density of states label between its Fermi level and each of energies, electrons above and
     holes below it, smoothed by Gaussian steps of width; and the energies at least two widths inside the label."""
@@ -424,6 +433,7 @@ _LOSS_FUNCTIONS = {
     "vacuum_potential": weighted_mean_squared_error_vacuum_potential,
     "band_gap": weighted_mean_squared_error_band_gap,
     "quasi_fermi_level_splitting": weighted_mean_squared_error_quasi_fermi_level_splitting,
+    "magnetic_forces": mean_squared_error_magnetic_forces,
     "dos": weighted_mean_squared_error_dos,
     "fourier_density": FourierDensityError,
     "fourier_potential": FourierPotentialError,

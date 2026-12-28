@@ -2,8 +2,9 @@ heads:
   default:
     arrays_keys:
       forces: vasp_forces
+      hubbard_u: hubbard_u  # U - J (eV) of every atom, 0 without +U
     info_keys:
-      energy: vasp_free_energy
+      energy: vasp_aligned_free_energy  # PBE and PBE+U on one scale
       dipole: vasp_dipole
       external_field: external_field
       fermi_level: vasp_efermi
@@ -23,6 +24,7 @@ device: cuda
 enable_cueq: true
 default_dtype: float64
 model: PotentialResponse
+exchange: true  # the moments of the atoms are variables of the energy: every magnetic state
 atomic_multipoles_max_l: 1
 atomic_multipoles_smearing_width: 1.5
 kspace_cutoff_factor: 1.0
@@ -53,7 +55,8 @@ results_dir: results
 model_dir: models
 foundation_model: /fs/cephfs/data/qm_inorganics/mace_models/mace-mh-1.model
 foundation_head: omat_pbe
-multiheads_finetuning: false
+multiheads_finetuning: true
+pt_train_file: omat
 train_schedule:
   0:
     name: warmup
@@ -74,12 +77,18 @@ train_schedule:
         weight: 10.0
         smearing_widths: [1.0]
       fermi_level: 100.0
+      band_gap: 100.0
       dos: 100.0
+      replay: 10.0
   1:
     name: stage1
     start: 10
     end: 49
     lr: 0.001
+    embedding_lr: 0.0001
+    interactions_decay_lr: 0.0001
+    interactions_no_decay_lr: 0.0001
+    products_lr: 0.0001
     loss:
       energy_per_atom: 1000.0
       forces: 1000.0
@@ -94,7 +103,9 @@ train_schedule:
         weight: 10.0
         smearing_widths: [1.0]
       fermi_level: 100.0
+      band_gap: 100.0
       dos: 100.0
+      replay: 10.0
   2:
     name: stage2
     start: 50
@@ -118,7 +129,9 @@ train_schedule:
         weight: 10.0
         smearing_widths: [1.0]
       fermi_level: 100.0
+      band_gap: 100.0
       dos: 100.0
+      replay: 10.0
   3:
     name: stage3
     start: 150
@@ -138,7 +151,9 @@ train_schedule:
         weight: 10.0
         smearing_widths: [1.0]
       fermi_level: 100.0
+      band_gap: 100.0
       dos: 100.0
+      replay: 10.0
   4:
     name: stage4
     start: 200
@@ -158,4 +173,6 @@ train_schedule:
         weight: 10.0
         smearing_widths: [1.0]
       fermi_level: 100.0
+      band_gap: 100.0
       dos: 100.0
+      replay: 10.0

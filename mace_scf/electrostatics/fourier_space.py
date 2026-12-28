@@ -154,6 +154,8 @@ class FourierSpace:
         self.present = positions.new_zeros((len(self.counts), self.size))
         self.present[self.batch, self.slot] = 1.
         self.width = model.density_width
+        # the last minimum of the energy at these positions, where the next one starts (PotentialResponse.minimum)
+        self.solutions = {}
         # the widest charges of a cell: the conduction states of an excited state are up to twice as wide
         excited = data.get('excited_electrons')
         self.widest = self.width*(1. if excited is None else 1.+(excited.reshape(-1) != 0.).to(self.volume))

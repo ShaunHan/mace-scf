@@ -898,6 +898,7 @@ FULL_RMSE = (
      ("fourier_magnetization_density",)),
     ("magmom_per_atom", "magmom / m muB / atom", "m muB", 2, "rmse_magnetic_moment",
      ("fourier_magnetization_density",)),
+    ("Fmag", "Fmag / meV / muB", "meV / muB", 1, "rmse_magnetic_forces", ("magnetic_forces",)),
     ("EF", "EF / meV", "meV", 1, "rmse_fermi_level", ("fermi_level", "fermi_level_per_atom")),
     ("WF", "WF / meV", "meV", 1, "rmse_work_function", ("vacuum_potential",)),
     ("ESPvac", "ESPvac / mV", "mV", 1, "rmse_vacuum_potential", ("vacuum_potential",)),
@@ -975,14 +976,15 @@ def largest_errors(delta, names, count=5):
 
 class ResponseErrors:
     """Validation errors of the Fermi level, vacuum potential, work function, band edges, density of states, magnetic
-    moment, quasi-Fermi level splitting and Fourier fields over the batches of evaluate, and the frames of the largest
-    errors."""
+    moment, magnetic forces, quasi-Fermi level splitting and Fourier fields over the batches of evaluate, and the frames
+    of the largest errors."""
 
     def __init__(self, model, loss_fn):
         self.numbers = getattr(model, "atomic_numbers", None)
         self.smearing_widths = fourier_smearing_widths(loss_fn)
         self.deltas = {key: [] for key in ("energy", "fermi_level", "vacuum_potential", "work_function", "band_gap",
-                                           "vbm_cbm", "dos", "magnetic_moment", "quasi_fermi_level_splitting")}
+                                           "vbm_cbm", "dos", "magnetic_moment", "magnetic_forces",
+                                           "quasi_fermi_level_splitting")}
         self.frames = {key: [] for key in ("energy", "fermi_level", "work_function", "band_gap",
                                            "quasi_fermi_level_splitting")}
         self.fourier = {}
@@ -1017,6 +1019,11 @@ class ResponseErrors:
             observed = (batch.quasi_fermi_level_splitting_weight > 0.0) & (batch.excited_electrons.reshape(-1) != 0.0)
             keep("quasi_fermi_level_splitting", batch.quasi_fermi_level_splitting.reshape(-1)
                  - output["quasi_fermi_level_splitting"].reshape(-1), observed)
+        if output.get("magnetic_forces") is not None:
+            # -dE/dm of the frames at the constrained moments of DFT
+            held = (batch.magnetic_forces_weight > 0.0)[batch.batch]
+            errors = (batch.magnetic_forces - output["magnetic_forces"])[held]
+            self.deltas["magnetic_forces"].append(errors.reshape(-1))
         if output.get("dos_electrons") is not None:
             squares, observed = dos_squared_errors(batch, output)
             keep("dos", squares.sqrt(), observed & (batch.dos_weight > 0.0))

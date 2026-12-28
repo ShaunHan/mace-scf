@@ -203,8 +203,8 @@ def fixed_solve(solve):
     return Solve.apply
 
 
-def minimum(model, response, space, charge, reach=None, thermal=None, electrons=None, training=False,
-            consumed=False):
+def minimum(model, response, space, charge, reach=None, thermal=None, electrons=None, skipped=None, moment=None,
+            spins=None, training=False, consumed=False):
     """PotentialResponse.minimum by conjugate gradients: the same minimum, state, energy and levels, to the tolerance
     of the Newton steps.
 
@@ -240,24 +240,18 @@ def minimum(model, response, space, charge, reach=None, thermal=None, electrons=
     # the atoms without a formal charge share what the formal charges of their frame leave over
     rest = atoms*(formal == 0.)
     formal = formal-rest*formal.sum(-1, keepdim=True)/rest.sum(-1, keepdim=True).clamp(min=1.)
-    # the ground levels on the energy grids and the electrons of the conduction states, of the excited state
-    partition = carriers = excited = held = None
+    # the electrons with a Fermi level of their own, of an excited state (PotentialResponse.promoted)
+    occupied = carriers = excited = held = None
     # what a carrier adds to the band opening of every excited atom, and the charges of its sites in the ground state
     growth = before = None
-
-    def conduction(delta, states=None):
-        first = slice(states)
-        return model.response.conduction(
-            coefficients[:, first], delta+origin[:, first], opening[:, first], partition[:, first],
-            origin[:, first], None if splitting is None else splitting[:, first], reach, thermal)
 
     def charges_at(delta, gap=None):
         dq, states = model.response.charge(coefficients, delta[:, :size]+origin, opening, background, origin,
                                            splitting, reach, thermal)
         if gap is None:
             return formal+dq, states
-        resting, resting_states, _ = conduction(delta[:, :size])
-        filled, filled_states, _ = conduction(delta[:, size:]-gap[:, None], held.shape[1])
+        resting, resting_states, _ = occupied(delta[:, :size])
+        filled, filled_states, _ = occupied(delta[:, size:]-gap[:, None], 1, held.shape[1])
         return (torch.cat((formal+dq+resting*excited, -filled*held), 1),
                 torch.cat((states-resting_states*excited, filled_states*held), 1))
 
@@ -267,8 +261,8 @@ def minimum(model, response, space, charge, reach=None, thermal=None, electrons=
                                                     splitting, reach, thermal)
         if gap is None:
             return energy
-        return torch.cat((energy+conduction(level)[2]*excited,
-                          -conduction(delta[:, size:]-gap[:, None], held.shape[1])[2]*held), 1)
+        return torch.cat((energy+occupied(level)[2]*excited,
+                          -occupied(delta[:, size:]-gap[:, None], 1, held.shape[1])[2]*held), 1)
 
     def solve(kernel, total, shifted, level_bias, mask, targets, start, order):
         """The minimum of the sites mask at the drive total: m, lambda and the levels of the sites and fields of the
@@ -286,18 +280,13 @@ def minimum(model, response, space, charge, reach=None, thermal=None, electrons=
 
         def respond(km, lam, total, at=None):
             """What the charges and multipoles answer to their levels and fields, and the slopes of the answer. With
-            at = (levels, gap), the answer of the charges linearized there."""
+            the levels at, the answer of the charges linearized there."""
             delta, field = levels(km, lam, total)
-            gap = lam[:, 1] if gapped else None
             if at is None:
-                dq, states = charges_at(delta, gap)
+                dq, states = charges_at(delta, lam[:, 1] if gapped else None)
             else:
-                dq, states = charges_at(*at)
-                moved = delta-at[0]
-                if gapped:
-                    # the conduction states lie gap lower
-                    moved = moved-(gap-at[1])[:, None]*fixed_shifted[:, :sites, 1]
-                dq = dq+states*moved
+                dq, states = charges_at(at)
+                dq = dq+states*(delta-at)
             return (torch.cat((dq*mask, (d0+polar*field)*kernel.present[:, sites:]), 1),
                     torch.cat((states*mask, polar*kernel.present[:, sites:]), 1))
 
@@ -334,7 +323,7 @@ def minimum(model, response, space, charge, reach=None, thermal=None, electrons=
             if start is None:
                 # from the responses linearized at the neutral levels
                 m, lam = fixed.new_zeros(graphs, kernel.rows), fixed.new_zeros(graphs, shifted.shape[-1])
-                answer, slopes = respond(torch.zeros_like(m), lam, fixed, (torch.zeros_like(mask), None))
+                answer, slopes = respond(torch.zeros_like(m), lam, fixed, torch.zeros_like(mask))
                 m, lam, solved = step(m, answer, slopes, None)
             else:
                 m, lam, solved = *start, None
@@ -383,13 +372,12 @@ def minimum(model, response, space, charge, reach=None, thermal=None, electrons=
                         x = x+conjugate_gradients(operator, left, preconditioner, tolerance, size=size)[0]
                 return x
             v = root*inverse(root*fixed_shifted, None if solved is None else solved[..., 1:])
-            at = levels(km, lam, fixed)[0], lam[:, 1] if gapped else None
         if order:
-            # steps at A held, on the responses linearized at the levels of the minimum (settled of the dense solve)
-            # with their derivatives: each makes the derivatives of the minimum exact to one order more
+            # steps at A held, on the responses with their derivatives: each makes the derivatives of the minimum exact
+            # to one order more
             invert = fixed_solve(inverse)
             for _ in range(order):
-                residual = respond(kernel(m[..., None]).squeeze(-1), lam, total, at)[0]-m
+                residual = respond(kernel(m[..., None]).squeeze(-1), lam, total)[0]-m
                 u = residual-(root*invert(root*kernel(residual[..., None], detach=True, solver=not refine))
                               ).squeeze(-1)
                 dlam = multipliers(m, u, v, targets)
@@ -420,23 +408,23 @@ def minimum(model, response, space, charge, reach=None, thermal=None, electrons=
     excitation = wide = None
     # derivatives of the minimum that the energy needs: none where it is stationary, the first where the levels are
     # used beyond it, by the orbital term or by an excited state, and one more for the forces of the forces
-    m, lam, level, field = solve(Kernel(space), total, column, bias, atoms, charge[:, None], None,
-                                 int(training)+int(consumed or electrons is not None))
+    m, lam, level, field = solve(Kernel(space), total, column, bias, atoms, charge[:, None],
+                                 space.solutions.get('ground'),
+                                 int(training)+int(consumed or electrons is not None or moment is not None))
+    space.solutions['ground'] = m.detach(), lam.detach()
     sites, level_bias, shown = size, bias, applied
-    if electrons is not None:
+    if electrons is not None or moment is not None:
         # the conduction states are those the ground state leaves empty, on the atoms of the excited cells; the
         # excited state starts from the ground state
-        partition, ground = level+origin, level
-        excited = (electrons != 0.)[:, None]
-        held = atoms[:, :int((atoms.sum(-1)*excited[:, 0]).max())]*excited
+        ground = level
+        occupied, excited, held, resting, carriers, extent, growth = model.promoted(
+            response, space, level, charge, formal.sum(-1), reach, thermal, electrons, skipped, moment, spins)
         states = held.shape[1]
         sites = size+states
-        resting = conduction(level)[0]*atoms*excited
-        carriers = electrons+resting.sum(-1)
+        elements = model.response.conduction_extent(
+            torch.eye(space.attrs.shape[-1], dtype=atoms.dtype, device=atoms.device), model.density_width)
         drive_c = space.conduction_sites(
-            model.response.conduction_extent(space.attrs[:, :states], model.density_width), held,
-            model.response.conduction_extent(torch.eye(space.attrs.shape[-1], dtype=atoms.dtype, device=atoms.device),
-                                             model.density_width))
+            extent, held, elements if moment is None else elements*torch.isnan(moment)[:, None, None])
 
         def sited(values, added):
             return torch.cat((values[:, :size], added, values[:, size:]), 1)
@@ -445,20 +433,22 @@ def minimum(model, response, space, charge, reach=None, thermal=None, electrons=
         mask, level_bias = torch.cat((atoms, held), 1), torch.cat((bias, bias[:, :states]), 1)
         rows = (count-1)*size
         columns = torch.stack((F.pad(mask, (0, rows)), F.pad(held, (size, rows))), -1)
-        start = (sited(m.detach()+F.pad(resting.detach(), (0, rows)), -resting[:, :states].detach()),
-                 F.pad(lam.detach(), (0, 1)))
-        growth = model.response.excitation_opening(space.attrs[:, :states])
+        start = space.solutions.get('state') or (
+            sited(m.detach()+F.pad(resting.detach(), (0, rows)), -resting[:, :states].detach()),
+            F.pad(lam.detach(), (0, 1)))
         if growth is not None:
             # the carriers of every atom, from the charges of its two sites beyond those of the ground state
             # (PotentialResponse.minimum)
-            growth, before = growth*held, torch.cat((m[:, :size]+resting, -resting[:, :states]), 1)
+            before = torch.cat((m[:, :size]+resting, -resting[:, :states]), 1)
             wider = .5*growth*(before[:, :states]-before[:, size:])
             total = total+F.pad(torch.cat((F.pad(wider, (0, size-states)), -wider), 1), (0, rows))
         m, lam, level, field = solve(Kernel(space, states, growth), total, columns, level_bias, mask,
                                      torch.stack((charge, -carriers), -1), start, int(training)+int(consumed))
-        # the splitting of every atom, from its level to that of its conduction states
-        excitation = ground, F.pad((level[:, :states]-level[:, size:]+lam[:, 1:])*held, (0, size-states))
+        space.solutions['state'] = m.detach(), lam.detach()
         wide = m[:, size:sites]
+        # the splitting of every atom and its electrons of the spin up less those of the spin down, as there
+        excitation = (ground, F.pad((level[:, :states]-level[:, size:]+lam[:, 1:])*held, (0, size-states)),
+                      m[:, :size]-formal-F.pad(wide, (0, size-states)))
     energy = energy_of(m, lam, level, field, level_bias, shown, sites)
     moments = m if wide is None else torch.cat((m[:, :size], m[:, sites:]), 1)
     state = torch.cat((moments.reshape(graphs, count, size).transpose(1, 2), amplitudes), -1)

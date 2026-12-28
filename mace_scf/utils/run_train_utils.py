@@ -326,7 +326,7 @@ def get_param_options(model, args):
     if args.model == "PotentialResponse":
         # weight decay on the maps of the response, not on its levels and offsets
         groups = {"response": [], "response_references": []}
-        for part in filter(None, (model.response, model.hybridization)):
+        for part in filter(None, (model.response, model.hybridization, model.exchange, model.hubbard)):
             for name, p in part.named_parameters():
                 groups["response" if name.endswith("weight") and p.ndim >= 2 else "response_references"].append(p)
         for group, params in groups.items():

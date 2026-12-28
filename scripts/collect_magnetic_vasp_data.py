@@ -1,6 +1,12 @@
 """Collect training labels directly from spin-polarized VASP outputs (ISPIN = 2), with the magnetization
-density. Edit the settings below."""
+density. Edit the settings below.
+
+Every converged run is a frame of its own, also several magnetic states of one geometry: the magnetization density says
+which state a frame is in. Every atom also gets its hubbard_u, U - J in eV (0 without +U), an input of a model whose
+arrays_keys name it. vasp_free_energy is the energy of the run, and vasp_aligned_free_energy counts a run with +U from
+the zero of PBE: the energy to train on when a data set has both."""
 from pathlib import Path
+from xml.etree import ElementTree
 import json
 import multiprocessing as mp
 import re
@@ -21,6 +27,11 @@ FOURIER_CUTOFF_FACTOR = 1.25  # XYZ bandwidth; must cover the model's k-space cu
 DENSITY_SIGMAS = [1.5]
 POTENTIAL_SIGMAS = [1.5]  # [] disables potential collection.
 FMAX_TOL = 10.0  # eV/A: largest atomic force of a kept frame.
+# The U - J (eV) of the Materials Project, and what puts the energy of an atom with it on the scale of PBE (eV): their
+# corrections for oxides with +U, from measured formation enthalpies (Wang et al., Sci. Rep. 11, 15496 (2021)).
+HUBBARD_U = {"V": 3.25, "Cr": 3.7, "Mn": 3.9, "Fe": 5.3, "Co": 3.32, "Ni": 6.2, "Mo": 4.38, "W": 6.2}
+HUBBARD_SHIFT = {"V": -1.7, "Cr": -1.999, "Mn": -1.668, "Fe": -2.256, "Co": -1.638, "Ni": -2.541, "Mo": -3.202,
+                 "W": -4.438}
 VALID_FRACTION = 0.2
 SPLIT_SEED = 7777
 # Original VASP IDs of each system, a folder of vasp_* batches under BASE_PATH: batch start + output index.
@@ -96,6 +107,39 @@ def dos_label(kpoints, parameters, fermi):
         inside = np.abs(bins) <= n
         np.add.at(dos, bins[inside] + n, k.weight / channel[k.s] * capacity / DOS_STEP)
     return dos
+
+
+def hubbard_u(outdir, count):
+    """U - J (eV) of every atom, from the LDAUU and LDAUJ of its species in the INCAR; zero without +U."""
+    settings, species = {}, None
+    for _, node in ElementTree.iterparse(str(outdir / "vasprun.xml")):
+        name = node.get("name")
+        if name in ("LDAU", "LDAUTYPE", "LDAUL", "LDAUU", "LDAUJ") and node.text:
+            settings.setdefault(name, node.text.split())
+        elif node.tag == "array" and name == "atoms":
+            species = [int(row[1].text) - 1 for row in node.iter("rc")]
+            break
+    if settings.get("LDAU", ["F"])[0].strip(".")[0].upper() != "T":
+        return np.zeros(count)
+    if species is None or len(species) != count or "LDAUU" not in settings:
+        raise ValueError(f"No LDAUU of every atom: {outdir}")
+    if int(settings.get("LDAUTYPE", [2])[0]) != 2:
+        print(f"Note {outdir}: hubbard_u is U - J, all that LDAUTYPE = 2 depends on; other types depend on both")
+    u = np.array(settings["LDAUU"], dtype=float)
+    u -= np.array(settings.get("LDAUJ", np.zeros(len(u))), dtype=float)
+    u[np.array(settings.get("LDAUL", np.full(len(u), 2)), dtype=int) < 0] = 0.0
+    return u[species]
+
+
+def aligned_energy(energy, atoms):
+    """The energy of a run on the scale of PBE: DFT+U counts that of an atom from another zero, moved here in
+    proportion to its U. A metal without U and its oxide with U then belong to one potential energy surface."""
+    for symbol, u in zip(atoms.get_chemical_symbols(), atoms.arrays["hubbard_u"]):
+        if u:
+            if symbol not in HUBBARD_SHIFT:
+                raise ValueError(f"HUBBARD_U and HUBBARD_SHIFT need {symbol}, which has U = {u} eV")
+            energy += HUBBARD_SHIFT[symbol] * u / HUBBARD_U[symbol]
+    return float(energy)
 
 
 def fourier_data(outdir, atoms, parameters, axis, plugin=False):
@@ -339,6 +383,7 @@ def collect_job(outdir):
     atoms.calc = None
     atoms.set_constraint()
     atoms.arrays["vasp_forces"] = forces
+    atoms.arrays["hubbard_u"] = hubbard_u(outdir, len(atoms))
     # The Fermi level and the band gap come from the eigenvalues at zero temperature, so that no smearing changes
     # them. A neutral cell with a gap above 0.1 eV has its Fermi level in the middle of the gap (VASP's EFERMI =
     # MIDGAP), so that its band edges lie half the band gap below and above the Fermi level; a neutral metal has
@@ -350,6 +395,7 @@ def collect_job(outdir):
     atoms.info = {
         "config_type": "slab" if slab else "bulk",
         "vasp_free_energy": float(energy),
+        "vasp_aligned_free_energy": aligned_energy(energy, atoms),
         "vasp_efermi": 0.5 * (edges[0] + edges[1]) if gapped else fermi,
         "total_charge": float(charge),
         "counter_charge": float(counter),
@@ -431,7 +477,7 @@ def drop_repeats(records):
     kept, earlier = [], {}
     for atoms, group, outdir in records:
         names = tuple(key for key in inputs if key in atoms.info)
-        values = (atoms.cell.array, atoms.positions, *(atoms.info[key] for key in names))
+        values = (atoms.cell.array, atoms.positions, atoms.arrays["hubbard_u"], *(atoms.info[key] for key in names))
         key = (tuple(atoms.get_chemical_symbols()), tuple(atoms.pbc), names,
                *((np.round(np.asarray(value, dtype=float), 6) + 0.0).tobytes() for value in values))
         jobs = earlier.setdefault(key, [])
@@ -444,6 +490,28 @@ def drop_repeats(records):
         jobs.append((atoms, outdir))
         kept.append((atoms, group))
     return kept
+
+
+def report_hubbard_steps(records):
+    """Prints what +U changes at one geometry once the energies are aligned, from the lowest runs with and without it.
+    A path from a metal to its oxide crosses this step where the atoms get their U."""
+    lowest = {}
+    for atoms, _ in records:
+        with_u = atoms.arrays["hubbard_u"] != 0
+        geometry = (tuple(atoms.numbers), *((np.round(array, 6) + 0.0).tobytes()
+                                            for array in (atoms.cell.array, atoms.positions)))
+        elements = "-".join(sorted(set(atoms.symbols[with_u])))
+        energies = lowest.setdefault(geometry, {})
+        energy = atoms.info["vasp_aligned_free_energy"], int(with_u.sum())
+        energies[elements] = min(energy, energies.get(elements, energy))
+    steps = {}
+    for energies in lowest.values():
+        for elements, (energy, count) in energies.items():
+            if elements and "" in energies:
+                steps.setdefault(elements, []).append((energy - energies[""][0]) / count)
+    for elements, values in sorted(steps.items()):
+        print(f"PBE+U minus PBE at one geometry, {elements}: {np.mean(values):+.3f} eV per atom with U on average, "
+              f"scatter {np.std(values):.3f} eV, {len(values)} pairs")
 
 
 def split_configs(records):
@@ -508,6 +576,7 @@ def collect():
     records = drop_repeats(records)
     print(f"{len(paths)} jobs: {len(paths) - collected} skipped by the checks above, "
           f"{collected - len(records)} repeats dropped, {len(records)} kept")
+    report_hubbard_steps(records)
     train, valid = split_configs(records)
     for path, configs in ((OUT_XYZ, [a for a, _ in records]),
                           (OUT_TRAIN_XYZ, train), (OUT_VALID_XYZ, valid)):
