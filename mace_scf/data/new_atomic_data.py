@@ -159,7 +159,7 @@ class ExtAtomicData(AtomicData):
     excited_state: torch.Tensor  # the n of the n-th excited state, of a frame with excited_electrons
     total_magnetic_moment: torch.Tensor  # Bohr magnetons, held fixed: a setting, not a label; NaN: free
     initial_magmoms: torch.Tensor  # moments (Bohr magnetons) of the atoms that the state of the frame starts from
-    magnetic_forces: torch.Tensor  # -dE/dm (eV per Bohr magneton) of DFT at constrained moments, the initial_magmoms
+    magnetic_forces: torch.Tensor  # -dE/dm (eV per Bohr magneton) of DFT, zero where it relaxed the moments
     magnetic_forces_weight: torch.Tensor
     hubbard_u: torch.Tensor  # U - J (eV) of every atom, 0 without +U, NaN: by its neighbours; a setting, not a label
 
@@ -428,7 +428,7 @@ class ExtAtomicData(AtomicData):
         fourier_magnetization_density, fourier_magnetization_density_shape = fourier("fourier_magnetization_density")
         # the magnetic state of a training frame is that of its magnetization density, whichever DFT has found
         density = config.properties.get("fourier_magnetization_density")
-        if density is not None and config.properties.get("magnetic_forces") is None:
+        if density is not None:
             moments = point_moments(np.asarray(density, dtype=float), np.asarray(config.cell, dtype=float),
                                     np.asarray(config.positions))
             # where no atom has a moment it is the nonmagnetic state, exactly

@@ -27,12 +27,10 @@ class Kernel:
     """Hessian K of the electrostatic energy in the charges of the atoms, the charges of the first states atoms'
     conduction states (FourierSpace.conduction_sites) and the multipole coefficients of order l >= 1, rows (component,
     atom) as in FourierSpace.multipole_terms with the conduction states after the charges. K m is two transforms
-    between the atoms and the plane waves, and the dipole of a slab. With growth (graphs, states), K has the band
-    opening that grows with the carriers of every atom, the charge of its states less that of its conduction states:
-    growth/2 times the carriers, on the one and against the other (PotentialResponse.minimum)."""
+    between the atoms and the plane waves, and the dipole of a slab."""
 
-    def __init__(self, space, states=0, growth=None):
-        self.space, self.states, self.growth = space, states, growth
+    def __init__(self, space, states=0):
+        self.space, self.states = space, states
         size, count = space.size, space.num_moments
         re, im = phase_factors(space.max_l, -1., space.k)
         shape = space.smooth[..., None]*space.harmonics[..., :count]
@@ -82,11 +80,6 @@ class Kernel:
         parts.append(sampled[:, :, 1:].transpose(1, 2).flatten(1, 2))
         dipole = (self.dipole.detach() if detach or solver else self.dipole)[..., None]
         product = torch.cat(parts, 1)+space.slab_factor[:, None, None]*dipole*(dipole*m).sum(1, keepdim=True)
-        if self.growth is not None:
-            half = .5*(self.growth.detach() if detach or solver else self.growth)[..., None]
-            wider = half*(m[:, :states]-m[:, size:size+states])
-            product = product+torch.cat((F.pad(wider, (0, 0, 0, size-states)),
-                                         F.pad(-wider, (0, 0, 0, self.rows-size-states))), 1)
         return product*self.present[..., None]
 
 
@@ -94,8 +87,7 @@ class LowModes:
     """Preconditioner of 1 + D K D, D^2 the slopes of the responses: the exact inverse of 1 + D K' D, K' the part of K
     of the plane waves of largest weight, the long waves, and of the dipole of a slab. These are the part of K that
     grows with the size of a frame; with K' = Z^T Z, Z a row for every such wave, the inverse is
-    1 - D Z^T (1 + Z D^2 Z^T)^-1 Z D, positive for any slopes. The diagonal L of the growth of the band openings
-    (Kernel.growth) is inverted with it: 1 + D (K' + L) D = W (1 + D' K' D') W, W^2 = 1 + D^2 L and D' = D / W."""
+    1 - D Z^T (1 + Z D^2 Z^T)^-1 Z D, positive for any slopes."""
 
     def __init__(self, space, kernel, modes=PRECONDITIONER_MODES, size=PRECONDITIONER_SIZE):
         states, count, half = kernel.states, space.num_moments, space.half_count
@@ -125,12 +117,7 @@ class LowModes:
         parts.append(waves[:, :, 1:].flatten(2))
         table = torch.cat(parts, -1)*torch.cat((weight, weight), 1).sqrt()[..., None]
         self.table = torch.cat((table, (space.slab_factor.sqrt()[:, None]*kernel.dipole.detach())[:, None]), 1)
-        self.local = None
-        if kernel.growth is not None:
-            wider = .5*kernel.growth.detach()
-            self.local = torch.cat((F.pad(wider, (0, space.size-states)),
-                                    F.pad(wider, (0, rows-space.size-states))), 1)
-        self.slopes = self.root = self.cholesky = self.scale = None
+        self.slopes = self.root = self.cholesky = None
 
     def factor(self, slopes):
         """Sets the slopes D^2 (graphs, rows) of the responses. Slopes within PRECONDITIONER_DRIFT of those of the last
@@ -138,20 +125,14 @@ class LowModes:
         if self.slopes is not None and bool(((slopes-self.slopes).abs() <= PRECONDITIONER_DRIFT*self.slopes).all()):
             return
         self.slopes = slopes
-        if self.local is not None:
-            self.scale = (1.+slopes*self.local).rsqrt()[..., None]
-            slopes = slopes*self.scale.squeeze(-1).square()
         self.root = slopes.sqrt()[..., None]
         gram = (self.table*slopes[:, None])@self.table.transpose(1, 2)
         gram.diagonal(dim1=1, dim2=2).add_(1.)
         self.cholesky = torch.linalg.cholesky(gram)
 
     def __call__(self, v):
-        if self.scale is not None:
-            v = self.scale*v
         solved = torch.cholesky_solve(self.table@(self.root*v), self.cholesky)
-        v = v-self.root*(solved.transpose(1, 2)@self.table).transpose(1, 2)
-        return v if self.scale is None else self.scale*v
+        return v-self.root*(solved.transpose(1, 2)@self.table).transpose(1, 2)
 
 
 def conjugate_gradients(operator, b, preconditioner, tolerance, start=None, size=None, limit=SOLVER_ITERATIONS):
@@ -228,7 +209,7 @@ def minimum(model, response, space, charge, reach=None, thermal=None, electrons=
     energy (by the orbital term and the energies of the excited states; the ground levels of an excited state always
     are), which needs one order more: a second such step.
     """
-    bias, dd_dE, coefficients, d0, amplitudes, band_offset, opening, splitting, background = response
+    bias, dd_dE, coefficients, d0, amplitudes, band_offset, opening, background = response
     atoms, size, count = space.present, space.size, space.num_moments
     graphs = len(atoms)
     spectrum = amplitude_spectrum(amplitudes, space)
@@ -243,12 +224,10 @@ def minimum(model, response, space, charge, reach=None, thermal=None, electrons=
     formal = formal-rest*formal.sum(-1, keepdim=True)/rest.sum(-1, keepdim=True).clamp(min=1.)
     # the electrons with a Fermi level of their own, of an excited state (PotentialResponse.promoted)
     occupied = carriers = excited = held = None
-    # what a carrier adds to the band opening of every excited atom
-    growth = None
 
     def charges_at(delta, gap=None):
-        dq, states = model.response.charge(coefficients, delta[:, :size]+origin, opening, background, origin,
-                                           splitting, reach, thermal)
+        dq, states = model.response.charge(coefficients, delta[:, :size]+origin, opening, background, origin, reach,
+                                           thermal)
         if gap is None:
             return formal+dq, states
         resting, resting_states, _ = occupied(delta[:, :size])
@@ -258,8 +237,8 @@ def minimum(model, response, space, charge, reach=None, thermal=None, electrons=
 
     def energy_at(delta, gap=None):
         level = delta[:, :size]
-        energy = formal*level+model.response.energy(coefficients, level+origin, origin, opening, background,
-                                                    splitting, reach, thermal)
+        energy = formal*level+model.response.energy(coefficients, level+origin, origin, opening, background, reach,
+                                                    thermal)
         if gap is None:
             return energy
         return torch.cat((energy+occupied(level)[2]*excited,
@@ -400,8 +379,6 @@ def minimum(model, response, space, charge, reach=None, thermal=None, electrons=
         charges, moments = m[:, :sites], m[:, sites:]
         energy = ((charges*level-energy_at(level, gap)-level_bias*charges).sum(-1)
                   + ((moments-d0)*field-.5*polar*field.square()).sum(-1)-(m*applied).sum(-1))
-        if growth is not None:
-            energy = energy+(growth*excitation[3][:, :growth.shape[1]].square()).sum(-1)
         return energy if gap is None else energy+gap*carriers
 
     total, column = applied+drive, F.pad(atoms, (0, (count-1)*size))[..., None]
@@ -417,7 +394,7 @@ def minimum(model, response, space, charge, reach=None, thermal=None, electrons=
         # the conduction states are those the ground state leaves empty, on the atoms of the excited cells; the
         # excited state starts from the ground state
         ground = level
-        occupied, excited, held, resting, carriers, extent, growth = model.promoted(
+        occupied, excited, held, resting, carriers, extent = model.promoted(
             response, space, level, charge, formal.sum(-1), reach, thermal, electrons, moment, spins)
         states = held.shape[1]
         sites = size+states
@@ -436,17 +413,13 @@ def minimum(model, response, space, charge, reach=None, thermal=None, electrons=
         start = space.solutions.get('state') or (
             sited(m.detach()+F.pad(resting.detach(), (0, rows)), -resting[:, :states].detach()),
             F.pad(lam.detach(), (0, 1)))
-        # the carriers of an atom, from the charges of its two sites beyond those of the ground state
-        # (PotentialResponse.minimum)
+        # the charges of the sites in the ground state
         before = torch.cat((m[:, :size]+resting, -resting[:, :states]), 1)
-        if growth is not None:
-            wider = .5*growth*(before[:, :states]-before[:, size:])
-            total = total+F.pad(torch.cat((F.pad(wider, (0, size-states)), -wider), 1), (0, rows))
-        m, lam, level, field = solve(Kernel(space, states, growth), total, columns, level_bias, mask,
+        m, lam, level, field = solve(Kernel(space, states), total, columns, level_bias, mask,
                                      torch.stack((charge, -carriers), -1), start, int(training)+int(consumed))
         space.solutions['state'] = m.detach(), lam.detach()
         wide = m[:, size:sites]
-        excitation = model.excited(m[:, :sites], before, level, lam[:, 1], ground, formal, held, moment)
+        excitation = model.excited(m[:, :sites], before, ground, formal, held, moment)
     energy = energy_of(m, lam, level, field, level_bias, shown, sites)
     moments = m if wide is None else torch.cat((m[:, :size], m[:, sites:]), 1)
     state = torch.cat((moments.reshape(graphs, count, size).transpose(1, 2), amplitudes), -1)

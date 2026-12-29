@@ -352,10 +352,9 @@ class Hybridization(nn.Module):
     def forward(self, chemical, attrs, space, edge_index, vectors, lengths, unit_shifts, band, places, width,
                 training=False, solver='dense'):
         """band (frames, atoms, states) are the electrons of the band states of every atom, places their depths below
-        the Fermi level (eV), those of both spins side by side for spin-polarized data, each state a Gaussian step of
-        half width width; unit_shifts are the cells of the receivers of the edges; training marks a training step.
-        solver is 'dense', one diagonalization of all orbitals of a frame for each wave vector, or 'sparse', the same
-        sum from the sets of bonded atoms (spectral_sums)."""
+        the Fermi level (eV), each state a Gaussian step of half width width; unit_shifts are the cells of the
+        receivers of the edges; training marks a training step. solver is 'dense', one diagonalization of all orbitals
+        of a frame for each wave vector, or 'sparse', the same sum from the sets of bonded atoms (spectral_sums)."""
         rounding = TRAINING_ROUNDING if training else ROUNDING
         species = space.unpack(attrs)
         occupied = self.occupied[species.argmax(-1)]

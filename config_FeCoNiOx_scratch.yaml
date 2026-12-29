@@ -3,6 +3,7 @@ heads:
     arrays_keys:
       forces: vasp_forces
       hubbard_u: hubbard_u  # U - J (eV) of every atom, 0 without +U
+      magnetic_forces: vasp_magnetic_forces  # -dE/dm, zero at the moments of DFT
     info_keys:
       energy: vasp_aligned_free_energy  # PBE and PBE+U on one scale
       dipole: vasp_dipole
@@ -24,7 +25,6 @@ device: cuda
 enable_cueq: true
 default_dtype: float64
 model: PotentialResponse
-exchange: true  # the moments of the atoms are variables of the energy: every magnetic state
 hidden_irreps: 128x0e + 128x1o
 MLP_irreps: 64x0e
 num_interactions: 2
@@ -78,6 +78,7 @@ train_schedule:
       fourier_magnetization_density:
         weight: 10.0
         smearing_widths: [1.0]
+      magnetic_forces: 300.0
       fermi_level: 100.0
       band_gap: 100.0
       dos: 100.0
@@ -99,6 +100,7 @@ train_schedule:
       fourier_magnetization_density:
         weight: 10.0
         smearing_widths: [1.0]
+      magnetic_forces: 300.0
       fermi_level: 100.0
       band_gap: 100.0
       dos: 100.0
@@ -120,6 +122,7 @@ train_schedule:
       fourier_magnetization_density:
         weight: 10.0
         smearing_widths: [1.0]
+      magnetic_forces: 300.0
       fermi_level: 100.0
       band_gap: 100.0
       dos: 100.0
@@ -141,6 +144,7 @@ train_schedule:
       fourier_magnetization_density:
         weight: 10.0
         smearing_widths: [1.0]
+      magnetic_forces: 300.0
       fermi_level: 100.0
       band_gap: 100.0
       dos: 100.0
@@ -162,6 +166,7 @@ train_schedule:
       fourier_magnetization_density:
         weight: 10.0
         smearing_widths: [1.0]
+      magnetic_forces: 300.0
       fermi_level: 100.0
       band_gap: 100.0
       dos: 100.0

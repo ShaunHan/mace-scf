@@ -32,9 +32,6 @@ REACH = 6
 INSULATING_LEVEL_RANGE = 1.5
 # Boltzmann constant (eV/K)
 BOLTZMANN = 8.617333262e-5
-# what a carrier adds to the band opening of an excited atom (V/e) per unit of the number of its element, and the
-# range of that number around zero over which it sets in (excitation_opening)
-EXCITATION_OPENING, EXCITATION_ONSET = 40., 1./700.
 # electrons in either closed shell of an atom, the core at the lowest of its energies and the continuum at the highest
 CLOSED_SHELL = 8.
 # Gaussian steps whose sum is the Fermi-Dirac function (fermi_nodes): its occupations to 1.2e-4, and its tails to 1%
@@ -117,17 +114,18 @@ def vector_harmonics(vector, order):
     return vector if order <= 1 else torch.cat((vector, solid_harmonics(order, vector)[..., 4:]), -1)
 
 
-def passed_states(band, place, width, runs):
+def passed_states(band, place, width):
     """The function passed(moves) of the states (e) that every atom passes when its level moves by moves energy
     spacings, and of its density of states (e/V) at the moved level. band and place are (..., atoms, energies), moves
     (K,) whole spacings or (..., 1, K).
 
-    The energies come in runs of equal spacing: the states of a run below the level are a running sum, and only the
-    2 REACH states around the level need their Gaussian steps.
+    The energies come in two runs of equal spacing, the halves of the grid that the band opening moves apart: the
+    states of a run below the level are a running sum, and only the 2 REACH states around the level need their Gaussian
+    steps.
     """
-    size, around = band.shape[-1]//runs, torch.arange(-REACH, REACH, device=band.device)
-    band = band.reshape(*band.shape[:-1], runs, size)
-    first = place.reshape(*place.shape[:-1], runs, size)[..., :1]/width
+    size, around = band.shape[-1]//2, torch.arange(-REACH, REACH, device=band.device)
+    band = band.unflatten(-1, (2, size))
+    first = place.unflatten(-1, (2, size))[..., :1]/width
     running, padded = F.pad(band.cumsum(-1), (1, 0)), F.pad(band, (1, 1))
 
     def read(whole, fraction):
@@ -151,22 +149,18 @@ def passed_states(band, place, width, runs):
 
 class AtomicResponse(nn.Module):
     """Response of every atom, read from the scalars and vectors of all layers: its bias (neutral level), dd_dE,
-    permanent moments d0, local amplitudes, and its density of states with band offset, band opening, background and,
-    for spin-polarized data, spin splitting.
+    permanent moments d0, local amplitudes, and its density of states with band offset, band opening and background.
 
     The density of states is a sum of Gaussians on a grid of energies with no energy at its centre. The band opening
     moves the lower half of the grid down and the upper half up by half of it, and the band offset moves the grid on
     the axis of the potential at the atom. The background is a constant density of states, not counted in the band
-    edges. Each spin holds half of the states, split by the spin splitting. At an electronic temperature the states
-    fill with the Fermi-Dirac function (thermal_widths), and charges and energies count from the neutral atom at zero
-    temperature. The electrons in the conduction states of an excited state are a charge of their own width, one
-    learned width per element (conduction_extent). With excitation_opening, the band opening of an excited atom grows
-    with the holes and the electrons that it holds, by one learned number per element (excitation_opening).
+    edges. At an electronic temperature the states fill with the Fermi-Dirac function (thermal_widths), and charges and
+    energies count from the neutral atom at zero temperature. The electrons in the conduction states of an excited
+    state are a charge of their own width, one learned width per element (conduction_extent).
     """
 
     def __init__(self, num_scalars, num_vectors, num_layers, num_elements, num_sources, energy_range=ENERGY_RANGE,
-                 smearing_width=RESOLUTION, width=64, max_l=1, completion_max_l=1, spin_polarized=False,
-                 vector_layers=None, excitation_opening=False):
+                 smearing_width=RESOLUTION, width=64, max_l=1, completion_max_l=1, vector_layers=None):
         super().__init__()
         # linear maps of every layer, summed
         self.mixer_scalar = nn.Parameter(torch.randn(num_layers*num_scalars, num_scalars))
@@ -195,13 +189,6 @@ class AtomicResponse(nn.Module):
         self.band_opening_readout = nn.Linear(width, 1, bias=False)
         self.background_readout = nn.Linear(width, 1)
         self.species_conduction_width = nn.Parameter(torch.zeros(num_elements))
-        if excitation_opening:
-            self.species_excitation_opening = nn.Parameter(torch.zeros(num_elements))
-        self.spin_polarized = bool(spin_polarized)
-        if self.spin_polarized:
-            self.species_spin_splitting = nn.Parameter(torch.zeros(num_elements))
-            self.spin_splitting_readout = nn.Linear(width, 1, bias=False)
-            nn.init.zeros_(self.spin_splitting_readout.weight)
         self.species_source = nn.Parameter(torch.zeros(num_elements, num_sources))
         self.local_source_scalar = nn.Linear(width, num_sources, bias=False)
         self.local_source_vectors = nn.ModuleList(nn.Linear(self.vector_width, num_sources, bias=False)
@@ -217,12 +204,11 @@ class AtomicResponse(nn.Module):
         self.register_buffer('scalar_unit', torch.ones(num_scalars))
         self.register_buffer('vector_unit', torch.ones(num_vectors))
 
-    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        # weights saved before the model had its excitation opening: the opening starts from zero
-        name = prefix+'species_excitation_opening'
-        if hasattr(self, 'species_excitation_opening') and name not in state_dict:
-            state_dict[name] = torch.zeros_like(self.species_excitation_opening)
-        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        if {'species_excitation_opening', 'species_spin_splitting'} & set(self._parameters):
+            raise ValueError('This model describes its excited or magnetic states as an earlier version of the code '
+                             'did: use it with that version, or train it again')
 
     def mix(self, scalars, vectors):
         return (scalars@self.mixer_scalar/math.sqrt(self.mixer_scalar.shape[1]),
@@ -260,11 +246,8 @@ class AtomicResponse(nn.Module):
         amplitudes = [attrs@self.species_source+self.local_source_scalar(hidden)]
         for l, layer in enumerate(self.local_source_vectors, 1):
             amplitudes.append(layer(harmonics[..., l*l-1:(l+1)**2-1].transpose(-1, -2)).transpose(-1, -2).flatten(-2))
-        splitting = None
-        if self.spin_polarized:
-            splitting = (attrs@self.species_spin_splitting+self.spin_splitting_readout(hidden)[..., 0])*mask
         return (bias, dd_dE, coefficients, d0*mask[..., None], torch.cat(amplitudes, -1)*mask[..., None],
-                band_offset, band_opening, splitting, background)
+                band_offset, band_opening, background)
 
     def origin(self, bias, band_offset):
         """Neutral level of every atom on its energy grid."""
@@ -274,26 +257,13 @@ class AtomicResponse(nn.Module):
         """Level of every atom from each of its energies, (..., atoms, energies)."""
         return level[..., None]-.5*opening[..., None]*self.dos_sides-self.dos_centers
 
-    def spin_states(self, band, place, splitting):
-        """States of both spins side by side, (..., atoms, 2 energies)."""
-        if splitting is None:
-            return band, place
-        half = .5*splitting[..., None]
-        return .5*torch.cat((band, band), -1), torch.cat((place-half, place+half), -1)
-
-    def charge(self, coefficients, level, opening, background, origin=None, splitting=None, reach=None, thermal=None):
+    def charge(self, coefficients, level, opening, background, origin=None, reach=None, thermal=None):
         """Charge of every atom, its states from origin to level, and its density of states at level. With reach, of
         its states within reach (eV) of origin only; a state leaves this range as a Gaussian step as wide as the
         states. With thermal (thermal_widths), the states fill with the Fermi-Dirac function at an electronic
         temperature, from the neutral atom at zero temperature."""
         w = self.dos_width
         origin = torch.zeros_like(level) if origin is None else origin
-        if splitting is not None:
-            half = .5*splitting
-            up = self.charge(coefficients, level-half, opening, background, origin-half, reach=reach, thermal=thermal)
-            down = self.charge(coefficients, level+half, opening, background, origin+half, reach=reach,
-                               thermal=thermal)
-            return .5*(up[0]+down[0]), .5*(up[1]+down[1])
         x0 = self.places(origin, opening)/w
         if reach is not None:
             coefficients = coefficients*gaussian_step(reach/w-x0.abs())
@@ -301,16 +271,7 @@ class AtomicResponse(nn.Module):
         dq = (coefficients*(filled-gaussian_step(x0))).sum(-1)*w+background*(level-origin)
         return dq, (coefficients*density).sum(-1)+background
 
-    def conduction(self, coefficients, level, opening, partition, thermal=None):
-        """Electrons of the conduction states of every atom at level: its states below partition, those its ground
-        state leaves empty, with a floor of DOS_FLOOR from partition."""
-        w = self.dos_width
-        states = coefficients*gaussian_step(self.places(partition, opening)/w)
-        return ((states*thermal_fill(-self.places(level, opening), w, thermal)[0]).sum(-1)*w
-                + DOS_FLOOR*(partition-level))
-
-    def promotion(self, coefficients, opening, background, origin, ground, splitting=None, reach=None, thermal=None,
-                  spins=None):
+    def promotion(self, coefficients, opening, background, origin, ground, reach=None, thermal=None, spins=None):
         """The electrons of a state that have a Fermi level of their own: the function occupied(delta, atoms) of the
         levels delta of all atoms, or of the first ones, gives their number, their density of states and the integral
         of the number over the level. In an excited state they fill the conduction states, those that the ground
@@ -319,12 +280,10 @@ class AtomicResponse(nn.Module):
         either spin has given or taken, and the cells (cells, 1) with a fixed total moment."""
         w = self.dos_width
 
-        def places(level):
-            return self.spin_states(coefficients, self.places(level, opening), splitting)[1]/w
-        neutral = places(origin)
+        neutral = self.places(origin, opening)/w
         within = 1. if reach is None else gaussian_step(reach/w-neutral.abs())
         # the states that they fill, with a floor of their density of states, and their number at the neutral level
-        states = self.spin_states(coefficients, neutral, splitting)[0]*within*gaussian_step(places(ground+origin))
+        states = coefficients*within*gaussian_step(self.places(ground+origin, opening)/w)
         floor, number = torch.full_like(ground, DOS_FLOOR), DOS_FLOOR*ground
         if spins is not None:
             up, moment, fixed = spins
@@ -353,42 +312,10 @@ class AtomicResponse(nn.Module):
         of its other charges: a Gaussian between one and two widths wide, by its element."""
         return 3.*width**2*torch.sigmoid(attrs@self.species_conduction_width)
 
-    def excitation_opening(self, attrs):
-        """What every carrier of an excited atom, a hole of its valence states or an electron of its conduction
-        states, adds to its band opening (V/e), by its element: EXCITATION_OPENING times the number of the element
-        where that is positive and nothing where it is negative, rounded over EXCITATION_ONSET. It is never
-        negative, so that the energy stays convex, and nearly zero at the start, 0.04 V/e: a model starts with the
-        bands of its ground state. None for a model without one: its excited states keep the bands of its ground
-        state."""
-        if not hasattr(self, 'species_excitation_opening'):
-            return None
-        return EXCITATION_OPENING*EXCITATION_ONSET*F.softplus(attrs@self.species_excitation_opening/EXCITATION_ONSET)
-
-    def moments(self, coefficients, level, opening, background, splitting, thermal=None, excitation=None):
-        """Magnetic moment of every atom (Bohr magnetons). With excitation = (partition, gap), of the excited state
-        whose conduction states fill to level - gap, gap (cells, atoms)."""
-        half = .5*splitting
-        moment = .5*(self.charge(coefficients, level+half, opening, background, thermal=thermal)[0]
-                     - self.charge(coefficients, level-half, opening, background, thermal=thermal)[0])
-        if excitation is None:
-            return moment
-        partition, gap = excitation
-
-        def refilled(shift):
-            return (self.conduction(coefficients, level+shift, opening, partition+shift, thermal)
-                    - self.conduction(coefficients, level+shift-gap, opening, partition+shift, thermal))
-        return moment+.5*(refilled(half)-refilled(-half))
-
-    def energy(self, coefficients, level, origin, opening, background, splitting=None, reach=None, thermal=None):
+    def energy(self, coefficients, level, origin, opening, background, reach=None, thermal=None):
         """Integral of the charge over the level, from origin to level. With thermal, from the states at zero
         temperature: it holds the free energy the electronic temperature takes from the states, exact for the
         Fermi-Dirac function (thermal_widths), and the Sommerfeld term of the background, -pi^2 (k_B T)^2 g/6."""
-        if splitting is not None:
-            half = .5*splitting
-            return .5*(self.energy(coefficients, level+half, origin+half, opening, background, reach=reach,
-                                   thermal=thermal)
-                       + self.energy(coefficients, level-half, origin-half, opening, background, reach=reach,
-                                     thermal=thermal))
         w = self.dos_width
         x0, span = self.places(origin, opening)/w, level-origin
         if reach is not None:
@@ -401,22 +328,20 @@ class AtomicResponse(nn.Module):
         widths, weights = thermal
         return energy+.25*background*((widths.square()*weights).sum(-1, keepdim=True)-w*w)
 
-    def electrons(self, coefficients, level, opening, background, steps, splitting=None):
+    def electrons(self, coefficients, level, opening, background, steps):
         """Electrons every atom takes up when the Fermi level rises by k energy spacings, k = -steps to steps."""
-        band, place = self.spin_states(coefficients, self.places(level, opening), splitting)
         moves = torch.arange(-steps, steps+1, device=level.device)
-        passed = passed_states(band, place, self.dos_width, 2*band.shape[-1]//len(self.dos_centers))(moves)[0]
+        passed = passed_states(coefficients, self.places(level, opening), self.dos_width)(moves)[0]
         return background[..., None]*moves*self.dos_width-passed.flip(-1)
 
-    def band_gap(self, coefficients, level, opening, mask, count, splitting=None, tolerance=1.e-10):
+    def band_gap(self, coefficients, level, opening, mask, count, tolerance=1.e-10):
         """The parts of the band gap below and above the Fermi level: the distances at which the band states of every
         cell hold count (cells,) holes below and count electrons above it.
 
         Newton steps inside a bracket find both, and one differentiable step at the root gives the derivatives.
         """
         w, top = self.dos_width, float(self.dos_centers[-1])
-        band, place = self.spin_states(coefficients, self.places(level, opening), splitting)
-        runs = 2*band.shape[-1]//len(self.dos_centers)
+        place = self.places(level, opening)
         tolerance = max(tolerance, 16.*torch.finfo(level.dtype).eps*top)
         direction = torch.tensor([1., -1.], dtype=level.dtype, device=level.device)
         target, floor = count[:, None].expand(-1, 2), count/w
@@ -425,7 +350,7 @@ class AtomicResponse(nn.Module):
             passed, states = ((x*mask[..., None]).sum(1) for x in read((direction*distance/w)[:, None]))
             return direction*passed-target, states
         with torch.no_grad():
-            fixed = passed_states(band, place, w, runs)
+            fixed = passed_states(coefficients, place, w)
             low, high = torch.zeros_like(target), torch.full_like(target, top)
             reached = held(fixed, high)[0] >= 0.
             distance = torch.where(reached, .5*high, high)
@@ -440,7 +365,7 @@ class AtomicResponse(nn.Module):
                 if converged:
                     break
             slope = torch.maximum(held(fixed, distance)[1], floor[:, None])
-        value = held(passed_states(band, place, w, runs), distance)[0]
+        value = held(passed_states(coefficients, place, w), distance)[0]
         # a part beyond the energy range stays there, with the derivative asking for the missing states
         value = value-torch.where(reached, 0., value.detach())
         parts = distance-value/slope

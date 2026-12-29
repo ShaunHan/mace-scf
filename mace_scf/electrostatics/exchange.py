@@ -127,7 +127,7 @@ class SpinResponse(AtomicResponse):
 
     def polarized(self, response, splitting, opening):
         """The moment m that the splitting gives the neutral atom, and the energy int m ds/2 that it gains."""
-        bias, _, bands, _, _, band_offset, _, _, background = response
+        bias, _, bands, _, _, band_offset, _, background = response
         origin, half = self.origin(bias, band_offset), .5*splitting
         return (.5*sum(side*self.charge(bands, origin+side*half, opening, background, origin)[0] for side in (1., -1.)),
                 .5*sum(self.energy(bands, origin+shift, origin, opening, background) for shift in (half, -half)))
@@ -145,12 +145,12 @@ class SpinResponse(AtomicResponse):
         the energy of the neutral atoms by the fields, counted from alone."""
         hidden, (free, gap, zero) = self.hidden(chemical+environment, vector), alone
         response = self.read(hidden, vector, attrs, mask)
-        bias, dd_dE, bands, d0, amplitudes, band_offset, _, _, background = response
+        bias, dd_dE, bands, d0, amplitudes, band_offset, _, background = response
         energy, opening = (self.field_readout(hidden-free)*mask[..., None]).unbind(-1)
         moment, gained = self.polarized(response, splitting, gap)
         bands_up, bands_down = (self.shifted(bands, .5*(side*splitting[..., None]+gap[..., None]*self.dos_sides)
                                              / self.dos_width) for side in (1., -1.))
-        return ((bias, dd_dE, bands_up+bands_down, d0, amplitudes, band_offset, opening, None, background),
+        return ((bias, dd_dE, bands_up+bands_down, d0, amplitudes, band_offset, opening, background),
                 (self.closed(bands_up, .5), moment), energy-gained+zero)
 
     @staticmethod
@@ -219,7 +219,7 @@ def self_consistent(evaluate, coupling, moments, batch, graphs, steps, tolerance
         curvature = dot(s_field, y)
         pairs = (pairs+[(step, y, s_field, y_field, curvature)])[-history:]
         softness = torch.where(curvature > 0., curvature/dot(y_field, y), softness)
-    return moments, energy, float(change.max())
+    return moments, energy, float(change[steps > 0].max())
 
 
 def magnetic_orders(matrix, moments, count):

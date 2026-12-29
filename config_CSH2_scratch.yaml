@@ -13,7 +13,6 @@ device: cuda
 enable_cueq: true
 default_dtype: float64
 model: PotentialResponse
-exchange: true  # for the triplets: each spin fills its own bands
 hidden_irreps: 128x0e + 128x1o + 128x2e
 MLP_irreps: 16x0e
 num_interactions: 2

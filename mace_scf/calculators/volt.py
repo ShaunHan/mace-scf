@@ -25,15 +25,15 @@ class MACEVoltCalculator(Calculator):
     INSULATING_LEVEL_RANGE of atomic_response) from its neutral level keep the electrons of the neutral atom.
     With return_band_properties the results also hold valence_band_maximum, conduction_band_minimum and band_gap,
     read from the states of the model at its own Fermi level. The states fill with the Fermi-Dirac function at the
-    electronic temperature in atoms.info (electronic_temperature, K, zero by default), and with excited_electrons in
-    atoms.info the results also hold quasi_fermi_level_splitting, dE/dX, the quasi-Fermi level of the excited
-    electrons above that of the valence states; fermi_level, -dE/dQ at fixed excited electrons, lies between them.
-    The band gap and the DOS of an excited state are those of its ground state, and its band edges are NaN: they have
-    no Fermi level of the ground state to lie at.
+    electronic temperature in atoms.info (electronic_temperature, K, zero by default).
 
-    Excited states of a molecule are excited_electrons = 1 with excited_state = 1, 2, ... in atoms.info for S1, S2, ...,
-    and total_magnetic_moment (Bohr magnetons) holds the total moment of the cell fixed, 2 for a triplet. states gives
-    the results of several states of the same atoms in one batch.
+    excited_electrons in atoms.info is the number of excited electrons, any number in a solid and 1 in a molecule, whose
+    states S1, S2, ... are excited_state = 1, 2, ... (1 by default). total_magnetic_moment (Bohr magnetons) holds the
+    total moment of the cell fixed, 2 for a triplet. states gives the results of several states of the same atoms in one
+    batch. The results of an excited state also hold quasi_fermi_level_splitting, dE/dX, the quasi-Fermi level of the
+    excited electrons above that of the valence states; fermi_level, -dE/dQ at fixed excited electrons, lies between
+    them. The band gap and the DOS of an excited state are those of its ground state, and its band edges are NaN: they
+    have no Fermi level of the ground state to lie at.
 
     The moments of a magnetic model (exchange) are variables of its energy, as in DFT. They start from
     atoms.set_initial_magnetic_moments and relax to the state they lie in, whose moments get_magnetic_moments returns;

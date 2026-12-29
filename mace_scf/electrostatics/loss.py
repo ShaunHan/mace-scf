@@ -279,7 +279,7 @@ def weighted_mean_squared_error_quasi_fermi_level_splitting(ref: Batch, pred: Te
 
 
 def mean_squared_error_magnetic_forces(ref: Batch, pred: TensorDict) -> torch.Tensor:
-    # magnetic_forces: [n_atoms, ] or [n_atoms, 3], -dE/dm at the constrained moments of DFT
+    # magnetic_forces: [n_atoms, ] or [n_atoms, 3], -dE/dm at the moments of DFT
     if pred.get("magnetic_forces") is None:
         return ref.weight.new_zeros(())
     configs_weight = (ref.weight * ref.magnetic_forces_weight)[ref.batch]  # [n_atoms, ]

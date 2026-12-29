@@ -1020,7 +1020,7 @@ class ResponseErrors:
             keep("quasi_fermi_level_splitting", batch.quasi_fermi_level_splitting.reshape(-1)
                  - output["quasi_fermi_level_splitting"].reshape(-1), observed)
         if output.get("magnetic_forces") is not None:
-            # -dE/dm of the frames at the constrained moments of DFT
+            # -dE/dm of the frames with this label, at the moments of DFT
             held = (batch.magnetic_forces_weight > 0.0)[batch.batch]
             errors = (batch.magnetic_forces - output["magnetic_forces"])[held]
             self.deltas["magnetic_forces"].append(errors.reshape(-1))

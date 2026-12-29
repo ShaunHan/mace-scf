@@ -87,9 +87,6 @@ def extended_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--newton_linear_solver", type=str, default="direct", choices=["direct", "iterative"])
     parser.add_argument("--hybridization_solver", type=str, default="dense", choices=["dense", "sparse"])
     parser.add_argument("--atomic_formal_charges", type=str, default="{}")
-    # the moments of the atoms as variables of the energy, coupled by exchange (Exchange): every magnetic state of a
-    # frame is a minimum of one energy. Without it a spin-polarized model reads one spin splitting from the geometry
-    parser.add_argument("--exchange", type=strict_str2bool, default=False)
     parser.add_argument(
         "--formal_charges_from_data", action="store_true", default=False
     )
