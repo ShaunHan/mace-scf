@@ -159,7 +159,7 @@ class ExtAtomicData(AtomicData):
     excited_state: torch.Tensor  # the n of the n-th excited state, of a frame with excited_electrons
     total_magnetic_moment: torch.Tensor  # Bohr magnetons, held fixed: a setting, not a label; NaN: free
     initial_magmoms: torch.Tensor  # moments (Bohr magnetons) of the atoms that the state of the frame starts from
-    magnetic_forces: torch.Tensor  # -dE/dm (eV per Bohr magneton) of DFT, zero where it relaxed the moments
+    magnetic_forces: torch.Tensor  # -dE/dm (eV per Bohr magneton) of DFT, zero where the data give none
     magnetic_forces_weight: torch.Tensor
     hubbard_u: torch.Tensor  # U - J (eV) of every atom, 0 without +U, NaN: by its neighbours; a setting, not a label
 

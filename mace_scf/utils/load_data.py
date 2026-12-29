@@ -187,6 +187,19 @@ def check_low_density_periodic_configs(
             )
 
 
+def fill_default_magnetic_forces(collections, train_schedule) -> None:
+    """Zero as the reference of a loss on magnetic_forces, where the data give no other: DFT relaxes the moments of a
+    frame, those of its magnetization density, until no force is left on them."""
+    if not any("magnetic_forces" in stage["loss"] for stage in train_schedule):
+        return
+    for _, configs in _named_config_splits(collections):
+        for config in configs:
+            if config.properties.get("magnetic_forces") is None:
+                # the missing array itself reads as zeros (ExtAtomicData)
+                relaxed = config.properties.get("fourier_magnetization_density") is not None
+                config.property_weights["magnetic_forces"] = float(relaxed)
+
+
 def check_weighted_losses_have_labels(collections, train_schedule) -> None:
     """A weighted loss term needs training frames with its label."""
     weighted = {name.removesuffix("_per_atom") for stage in train_schedule
@@ -252,6 +265,7 @@ def load_train_valid_sets_from_xyz(args: argparse.Namespace,  config_type_weight
         max_volume_per_atom=args.low_density_pbc_max_volume_per_atom,
         allow_low_density_pbc=args.allow_low_density_pbc,
     )
+    fill_default_magnetic_forces(collections, args.train_schedule)
     check_weighted_losses_have_labels(collections, args.train_schedule)
     if args.model == "LocalSplitCharges" and args.formal_charges_from_data:
         check_formal_charges_in_oxidation_state_range(

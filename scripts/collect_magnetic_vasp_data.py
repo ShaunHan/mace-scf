@@ -2,11 +2,9 @@
 density. Edit the settings below.
 
 Every converged run is a frame of its own, also several magnetic states of one geometry: the magnetization density says
-which state a frame is in. vasp_magnetic_forces, the force -dE/dm (eV per Bohr magneton) on the moment of every atom, is
-zero in a run that relaxes the moments: a training label that makes the moments of DFT a minimum of the model's energy.
-Every atom also gets its hubbard_u, U - J in eV (0 without +U), an input of a model whose arrays_keys name it.
-vasp_free_energy is the energy of the run, and vasp_aligned_free_energy counts a run with +U from the zero of PBE: the
-energy to train on when a data set has both."""
+which state a frame is in. Every atom also gets its hubbard_u, U - J in eV (0 without +U), an input of a model whose
+arrays_keys name it. vasp_free_energy is the energy of the run, and vasp_aligned_free_energy counts a run with +U from
+the zero of PBE: the energy to train on when a data set has both."""
 from pathlib import Path
 from xml.etree import ElementTree
 import json
@@ -385,8 +383,6 @@ def collect_job(outdir):
     atoms.set_constraint()
     atoms.arrays["vasp_forces"] = forces
     atoms.arrays["hubbard_u"] = hubbard_u(outdir, len(atoms))
-    if parameters.get("ispin", 1) == 2 and parameters.get("nupdown", -1) < 0:
-        atoms.arrays["vasp_magnetic_forces"] = np.zeros(len(atoms))  # -dE/dm: the run has relaxed the moments.
     # The Fermi level and the band gap come from the eigenvalues at zero temperature, so that no smearing changes
     # them. A neutral cell with a gap above 0.1 eV has its Fermi level in the middle of the gap (VASP's EFERMI =
     # MIDGAP), so that its band edges lie half the band gap below and above the Fermi level; a neutral metal has
