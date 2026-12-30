@@ -271,7 +271,10 @@ def starting_states(model, dataset, count=256, group=5):
     total = sum(data.node_attrs.t()@torch.stack((data.initial_magmoms.reshape(len(data.node_attrs), -1).norm(dim=-1),
                                                  torch.ones_like(data.node_attrs[:, 0])), -1) for data in dataset)
     model.exchange.mean_moments.copy_(total[:, 0]/total[:, 1].clamp(min=1.))
-    energies = response.dos_centers.double().cpu().numpy().reshape(-1, group).mean(1)
+    energies = response.dos_centers.double().cpu().numpy()
+    # the last energies fill up their group
+    energies = np.append(energies, energies[-1]+response.dos_width*np.arange(1, -len(energies) % group+1))
+    energies = energies.reshape(-1, group).mean(1)
     width = group*response.dos_width
     labelled = [data for data in dataset if int(data.dos_shape.reshape(-1)[0]) > 0]
     design, target = [np.zeros((0, elements*len(energies)))], [np.zeros(0)]
@@ -292,7 +295,8 @@ def starting_states(model, dataset, count=256, group=5):
     design, target = np.concatenate(design), np.concatenate(target)
     weak = 1.e-2*np.sqrt(np.square(design).sum(0).max(initial=1.))*np.eye(design.shape[1])
     states = nnls(np.concatenate((design, weak)), np.concatenate((target, weak.sum(0)*DOS_START)))[0]
-    states = torch.as_tensor(states.reshape(elements, -1).repeat(group, 1)).clamp(min=.1*DOS_START)
+    states = states.reshape(elements, -1).repeat(group, 1)[:, :len(response.dos_centers)]
+    states = torch.as_tensor(states).clamp(min=.1*DOS_START)
     with torch.no_grad():
         # the inverse of SpinResponse.states
         response.species_dos.copy_(torch.log(torch.expm1(states))-response.dos_readout.bias.cpu())
