@@ -17,19 +17,20 @@ from .atomic_response import (ENERGY_RANGE, ENERGY_ROOM, INSULATING_LEVEL_RANGE,
 from .exchange import Exchange, SpinResponse, largest, self_consistent, splitting_of, starting_states
 from .excitations import Excitations
 from .fourier_space import (FORM_FACTOR_GRID, FourierSpace, amplitude_spectrum, coefficient_contributions,
-                            component_orders, conduction_density, conduction_projection, moment_projection,
-                            point_modes, upstream_basis)
+                            component_orders, conduction_density, conduction_projection, gaussian_modes,
+                            moment_projection, upstream_basis)
 from .hubbard import HubbardU
 from .hybridization import BLOCH_LENGTH, Hybridization
 from .iterative import minimum as iterative_minimum
+from ..data.new_atomic_data import MAGNETIZATION_WIDTH
 
 # most electrons (e) between a band edge and the Fermi level of a cell, half a state
 BAND_EDGE_ELECTRONS = 1.
 # band edge count per volume (e/A^3) of a model whose training data have no density of states label
 BAND_EDGE_DENSITY = 7.5e-5
-# steps of the moments of a training frame towards those of the model, from those of DFT and from a total moment alone,
-# and how far (Bohr magnetons) they may go without leaving the state of DFT
-TRAINING_STEPS, TOTAL_STEPS, TRAINING_REACH = 2, 5, 1.
+# steps of the moments of a training frame without a magnetization density towards those of the model, from its start
+# moments and from a total moment alone
+TRAINING_STEPS, TOTAL_STEPS = 2, 5
 
 
 def screen_moments(kernel, total, response, d0, size):
@@ -459,11 +460,11 @@ class PotentialResponse(ScaleShiftMACE):
         """The moments (atoms, components) of the state that every frame has from its start moments, the minimum where
         they are those of the split bands (self_consistent), or without relax the start moments. energy_of gives the
         energy at an exchange field. A fixed total moment without moments of the atoms starts spread over them, and
-        these always relax. Moments that DFT held against magnetic forces stay.
+        these always relax.
 
-        The labels of a training frame are those of the state of DFT. Its moments take a few steps from those of DFT to
-        those of the bands, which teach the model that this state is such a minimum, and stay at those of DFT where
-        these steps would leave the state."""
+        The labels of a frame are those of the state of DFT, and its moments tell the valence of the atoms. A frame with
+        a label of its magnetization density or of magnetic forces therefore stays at the moments of DFT, in training as
+        in validation, as it stays at the positions of DFT."""
         batch, graphs = data['batch'], len(data['ptr'])-1
 
         @torch.no_grad()
@@ -478,15 +479,11 @@ class PotentialResponse(ScaleShiftMACE):
             spread = (largest(moments, batch, graphs) < 1.e-3)*total.nan_to_num()/data['ptr'].diff()
             start = torch.cat((moments[:, :-1], moments[:, -1:]+spread[batch][:, None]), 1)
             steps = torch.where(spread == 0., steps, TOTAL_STEPS if training else 200)
-        steps = steps*(largest(data['magnetic_forces'].reshape(len(moments), -1), batch, graphs) == 0.)
+        steps = steps*(data['fourier_magnetization_density_weight'] == 0.)*(data['magnetic_forces_weight'] == 0.)
         if not bool(steps.any()):
             return start
         relaxed, _, change = self_consistent(evaluate, coupling, start, batch, graphs, steps)
-        if training:
-            held = (data['fourier_magnetization_density_weight'] > 0.) & (
-                largest(relaxed-start, batch, graphs) > TRAINING_REACH)
-            relaxed = torch.where(held[batch][:, None], start, relaxed)
-        elif relax and change > 1.e-3:
+        if relax and not training and change > 1.e-3:
             logging.warning(f'Self-consistent moments stopped with a change of {change:.1e} Bohr magnetons')
         return relaxed
 
@@ -543,7 +540,7 @@ class PotentialResponse(ScaleShiftMACE):
                 else:
                     response, spins, polarization = self.response(
                         chemical, vector, space.attrs, space.present, alone,
-                        *map(space.pack, (splitting_of(field), coupling.environment(field))))
+                        *map(space.pack, (coupling.splitting(field), coupling.environment(field))))
                     polarization = polarization.sum(-1)
                 minimum = functools.partial(iterative_minimum, self, consumed=(
                     self.hybridization is not None or excitations is not None)) if iterative else self.minimum
@@ -569,8 +566,8 @@ class PotentialResponse(ScaleShiftMACE):
             matrices = None if excitations is None else excitations.matrices(scalars, vectors)
             coupling = alone = moments = field = None
             if exchange is not None:
-                coupling = exchange(space.unpack(chemical), data['node_attrs'], ctx.lengths, data['edge_index'],
-                                    None if self.hubbard is None else data['hubbard_u'])
+                coupling = exchange(space.unpack(chemical), data['node_attrs'], ctx.vectors, ctx.lengths,
+                                    data['edge_index'], None if self.hubbard is None else data['hubbard_u'])
                 alone = self.response.alone(chemical, vector, space.attrs, space.present,
                                             space.pack(coupling.own*coupling.mean_moments))
                 start = data['initial_magmoms'].reshape(len(positions), -1).to(space.volume)
@@ -587,11 +584,6 @@ class PotentialResponse(ScaleShiftMACE):
                                                              allow_unused=True)))
             if exchange is not None:
                 magnetic_forces = -gradients['moments']
-                if moments is not start and bool((data['magnetic_forces_weight'] > 0.).any()):
-                    # the labels are the forces on the moments of DFT
-                    start = start.clone().requires_grad_(True)
-                    there = solved(coupling.field(start), True)[0].sum()+coupling.energy(start).sum()
-                    magnetic_forces = -torch.autograd.grad(there, start, create_graph=training)[0]
         forces = None
         if compute_force:
             forces = -gradients['positions'] if gradients['positions'] is not None else torch.zeros_like(positions)
@@ -632,7 +624,7 @@ class PotentialResponse(ScaleShiftMACE):
                 'relaxed_moments': moments.detach(),
                 'magnetic_moment': scatter_sum(found, batch, dim=0, dim_size=len(space.counts)),
                 'fourier_magnetization_density': space.ngrid*torch.stack(
-                    [point_modes(space.pack(part), space) for part in found.unbind(-1)], -1),
+                    [gaussian_modes(space.pack(part), MAGNETIZATION_WIDTH, space) for part in found.unbind(-1)], -1),
                 'magnetic_forces': magnetic_forces}
             output.update({name: value.squeeze(-1) if collinear else value for name, value in values.items()})
             if exchange_constants:

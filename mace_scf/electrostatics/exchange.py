@@ -1,11 +1,11 @@
 """Exchange: the part of the energy that knows the spins, and with it the magnetic states of a frame."""
 import numpy as np
 import torch
+from e3nn import o3
 from mace.modules.radial import BesselBasis, PolynomialCutoff
 from scipy import sparse
 from scipy.optimize import nnls
 from torch import nn
-from torch.nn import functional as F
 
 from .atomic_response import DOS_START, AtomicResponse
 
@@ -29,11 +29,15 @@ class Exchange(nn.Module):
     so that W has no negative eigenvalue and the self-consistent moments are minima of the energy. The exchange field
     s = W m splits the bands of every atom (SpinResponse).
 
-    Electrons hop between the bands of the same spin, whose distance is that of the fields. The bands of an atom
-    therefore depend on v_i = sum_j t_ij (s_j - s_i), its neighbours j: not at all where all fields are equal, as in an
-    elemental ferromagnet, and most between opposite moments. The effect v^2/(1 + v^2) ends where the electrons no
-    longer hop, so that the moments cannot drive the bands, and the bands the moments, without limit. I, p and t are
-    read from the features of the atoms, p and t with the distance.
+    The bands of an atom follow the fields around it in two ways. Electrons hop between the bands of the same spin,
+    whose distance is that of the fields: v_i = sum_j t_ij (s_j - s_i) over the neighbours j vanishes where all fields
+    are equal, as in an elemental ferromagnet, and is largest between opposite moments. And the size of a moment tells
+    the valence of its atom, such as Fe2+ and Fe3+, by which it draws the electrons of its neighbours:
+    e_i = sum_j w_ij f(|s_j|), beside f(|s_i|) of the atom itself. t_ij and w_ij have parts of s, p and d symmetry
+    along the bond. The effect v^2/(1 + v^2) ends where the electrons no longer hop, so that the moments cannot drive
+    the bands, and the bands the moments, without limit. For the same reason the splitting of the bands and f saturate
+    beyond the largest moment of the element in the training data (largest_moments), where nothing is known. I, p, t
+    and w are read from the features of the atoms, all but I with the distance.
 
     As the E0s of MACE count from isolated atoms, the energy of exchange counts from atoms with the mean moment of their
     element in the training data (mean_moments), alone in their own field: the local energy of the backbone is that of
@@ -44,15 +48,18 @@ class Exchange(nn.Module):
         self.bessel, self.cutoff = BesselBasis(float(r_max), num_basis), PolynomialCutoff(float(r_max), 6)
         self.shared = nn.Sequential(nn.SiLU(), nn.Linear(width, width), nn.SiLU())
         self.register_buffer('mean_moments', torch.zeros(num_elements))
+        # Bohr magnetons, more than any atom has as long as no training frame has moments
+        self.register_buffer('largest_moments', torch.full((num_elements,), 10.))
         self.species = nn.Parameter(torch.zeros(num_elements))
         self.atom_readout = nn.Linear(width, 1, bias=False)
         self.pair_readout = nn.Linear(width, num_basis, bias=False)
-        self.hopping = nn.Linear(num_basis, width, bias=False)
-        self.hopping_readout = nn.Linear(width, width, bias=False)
+        self.hopping = nn.Linear(num_basis, 2*3*width, bias=False)
+        self.hopping_readout = nn.Linear(5*width, width, bias=False)
+        self.moment_embedding = nn.Parameter(torch.zeros(num_elements, num_basis, 2*width))
         for layer in (self.atom_readout, self.pair_readout, self.hopping_readout):
             nn.init.zeros_(layer.weight)
 
-    def forward(self, chemical, attrs, lengths, edge_index, hubbard_u=None):
+    def forward(self, chemical, attrs, vectors, lengths, edge_index, hubbard_u=None):
         """The exchange of a batch, from the features (atoms, width) and the U of the atoms."""
         hidden, (sender, receiver) = self.shared(chemical), edge_index
         stoner = 2.*EXCHANGE_START*torch.sigmoid(attrs@self.species+self.atom_readout(hidden)[:, 0])
@@ -62,28 +69,51 @@ class Exchange(nn.Module):
         # |p|, smooth where p changes its sign
         size = torch.ones_like(own).index_add(0, receiver, pair*torch.tanh(100.*pair))
         scale = torch.sqrt(stoner/size)
-        return Coupling(own, scale[sender]*pair*scale[receiver], self.hopping(radial)*hidden[sender],
-                        self.hopping_readout, edge_index, attrs@self.mean_moments)
+        harmonics = o3.spherical_harmonics([0, 1, 2], vectors, normalize=True, normalization='component')
+        weights = self.hopping(radial).unflatten(-1, (2, 3, -1))*hidden[sender][:, None, None]
+        weights = weights[:, :, [0]+3*[1]+5*[2]]*harmonics[:, None, :, None]
+        return Coupling(own, scale[sender]*pair*scale[receiver], *weights.unbind(1), self.hopping_readout,
+                        torch.einsum('az,zkc->akc', attrs, self.moment_embedding), edge_index,
+                        attrs@self.mean_moments, attrs@self.largest_moments)
 
 
 class Coupling:
-    """Exchange of the atoms of a batch: own (atoms,) and pair (edges,) are W, hopping (edges, channels) is t."""
+    """Exchange of the atoms of a batch: own (atoms,) and pair (edges,) are W, hopping and weights (edges, components,
+    channels) t and w, embedding (atoms, functions, 2 channels) f, of the atom itself and for its neighbours."""
 
-    def __init__(self, own, pair, hopping, readout, edge_index, mean_moments):
-        self.own, self.pair, self.hopping, self.readout = own, pair, hopping, readout
-        self.edge_index, self.mean_moments = edge_index, mean_moments
+    def __init__(self, own, pair, hopping, weights, readout, embedding, edge_index, mean_moments, largest_moments):
+        self.own, self.pair, self.hopping, self.weights, self.readout = own, pair, hopping, weights, readout
+        self.embedding, self.edge_index = embedding, edge_index
+        self.mean_moments, self.largest_moments = mean_moments, largest_moments
 
     def field(self, moments):
         """The exchange field W m of the moments (atoms, components)."""
         sender, receiver = self.edge_index
         return (self.own[:, None]*moments).index_add(0, receiver, self.pair[:, None]*moments[sender])
 
+    def splitting(self, field):
+        """Splitting (atoms,) of the bands at the exchange field: the field, up to that of the largest moment of the
+        element, and at most twice this one."""
+        full = self.own*self.largest_moments
+        share = splitting_of(field)/full
+        within = share.clamp(-1., 1.)
+        return full*(within+torch.tanh(share-within))
+
     def environment(self, field):
-        """What the exchange fields around an atom add to its features (atoms, width)."""
+        """What the exchange field of an atom and those around it add to its features (atoms, width)."""
         sender, receiver = self.edge_index
-        around = field.new_zeros(len(field), self.hopping.shape[1], field.shape[1]).index_add(
-            0, receiver, self.hopping[..., None]*(field[sender]-field[receiver])[:, None]).square().sum(-1)
-        return self.readout(around/(1.+around))
+        functions = functions_of(splitting_of(field)/(self.own*self.largest_moments), self.embedding.shape[1])
+        own, sent = torch.einsum('ak,akc->ac', functions, self.embedding).chunk(2, -1)
+        v = field.new_zeros(len(field), *self.hopping.shape[1:], field.shape[1]).index_add(
+            0, receiver, self.hopping[..., None]*(field[sender]-field[receiver])[:, None, None])
+        e = field.new_zeros(len(field), *self.weights.shape[1:]).index_add(
+            0, receiver, self.weights*sent[sender][:, None])
+
+        def sizes(squares, orders):
+            """x^2/(1 + x^2) of the parts x of every symmetry l, s, p and d."""
+            squares = [squares[:, l*l:(l+1)**2].mean(1) for l in orders]
+            return [square/(1.+square) for square in squares]
+        return self.readout(torch.cat(sizes(v.square().sum(-1), (0, 1, 2))+sizes(e.square(), (1, 2)), -1))+own+e[:, 0]
 
     def energy(self, moments):
         """What the exchange energy adds to that of the split bands, m.W m/4, by atom, beyond the atom with the mean
@@ -113,12 +143,14 @@ class SpinResponse(AtomicResponse):
         super().__init__(*args, **kwargs)
         # what every element adds to the readout of its density of states (starting_states)
         self.species_dos = nn.Parameter(torch.zeros(len(self.species_bias), len(self.dos_centers)))
+        nn.init.constant_(self.dos_readout.bias, DOS_START**.5)
         # what the fields around an atom add to its energy and to its band opening
         self.field_readout = nn.Linear(self.bias_readout.in_features, 2, bias=False)
         nn.init.zeros_(self.field_readout.weight)
 
     def states(self, hidden, attrs):
-        return F.softplus(self.dos_readout(hidden)+attrs@self.species_dos)
+        # the square of an amplitude, which is zero in a gap
+        return (self.dos_readout(hidden)+attrs@self.species_dos).square()
 
     def origin(self, bias, band_offset):
         # the neutral level stays on the inner half of the grid, among the states
@@ -163,6 +195,11 @@ class SpinResponse(AtomicResponse):
         weights = torch.stack(((1.-f)**3, 3.*f**3-6.*f**2+4., -3.*f**3+3.*f**2+3.*f+1., f**3), -1)/12.
         index = (base[..., None]+torch.arange(-1, 3, device=bands.device)).long().clamp(0, bands.shape[-1]-1)
         return torch.zeros_like(bands).scatter_add(-1, index.flatten(-2), (bands[..., None]*weights).flatten(-2))
+
+
+def functions_of(share, count):
+    """count smooth functions (atoms, count) of the size of a moment, given as its share (atoms,) of the largest one."""
+    return 1.-torch.cos(np.pi*torch.arange(1, count+1, device=share.device)*share.abs().clamp(max=1.)[:, None])
 
 
 def splitting_of(field):
@@ -263,14 +300,20 @@ def single_turns(matrix, moments, count):
 
 
 def starting_states(model, dataset, count=256, group=5):
-    """Sets the mean moment of every element, and starts its density of states from a non-negative least-squares fit of
-    their sum over the atoms to the density of states labels of count training frames. The bands of every atom are split
-    by the exchange field that its own moment has at the start of the model, and their neutral level is the Fermi level.
-    group neighbouring energies share a number, DOS_START where no label tells it. Returns the number of labels."""
+    """Sets the mean and the largest moment of every element, and starts its density of states from a non-negative
+    least-squares fit of their sum over the atoms to the density of states labels of count training frames. The bands of
+    every atom are split by the exchange field that its own moment has at the start of the model, and their neutral
+    level is the Fermi level. group neighbouring energies share a number, DOS_START where no label tells it. Returns the
+    number of labels."""
     response, elements = model.response, len(model.atomic_numbers)
-    total = sum(data.node_attrs.t()@torch.stack((data.initial_magmoms.reshape(len(data.node_attrs), -1).norm(dim=-1),
-                                                 torch.ones_like(data.node_attrs[:, 0])), -1) for data in dataset)
-    model.exchange.mean_moments.copy_(total[:, 0]/total[:, 1].clamp(min=1.))
+    # the moments (Bohr magnetons) of all atoms in the columns of their elements
+    attrs = torch.cat([data.node_attrs for data in dataset])
+    sizes = attrs*torch.cat([data.initial_magmoms.reshape(len(data.node_attrs), -1).norm(dim=-1, keepdim=True)
+                             for data in dataset])
+    largest_moments = sizes.amax(0)
+    model.exchange.mean_moments.copy_(sizes.sum(0)/attrs.sum(0).clamp(min=1.))
+    model.exchange.largest_moments.copy_(torch.where(
+        largest_moments > 0., largest_moments.clamp(min=1.), model.exchange.largest_moments.cpu()))
     energies = response.dos_centers.double().cpu().numpy()
     # the last energies fill up their group
     energies = np.append(energies, energies[-1]+response.dos_width*np.arange(1, -len(energies) % group+1))
@@ -290,7 +333,7 @@ def starting_states(model, dataset, count=256, group=5):
         for element, split in zip(data.node_attrs.argmax(-1).tolist(), splitting):
             for shift in (.5*split, -.5*split):
                 shares[:, element] += .5*np.clip(width-np.abs(held[:, None]-energies-shift), 0., None)/atoms
-        design.append(shares.reshape(len(held), -1))
+        design.append(shares.reshape(-1, elements*len(energies)))
         target.append((above-below)/atoms)
     design, target = np.concatenate(design), np.concatenate(target)
     weak = 1.e-2*np.sqrt(np.square(design).sum(0).max(initial=1.))*np.eye(design.shape[1])
@@ -299,5 +342,5 @@ def starting_states(model, dataset, count=256, group=5):
     states = torch.as_tensor(states).clamp(min=.1*DOS_START)
     with torch.no_grad():
         # the inverse of SpinResponse.states
-        response.species_dos.copy_(torch.log(torch.expm1(states))-response.dos_readout.bias.cpu())
+        response.species_dos.copy_(states.sqrt()-response.dos_readout.bias.cpu())
     return len(labelled)

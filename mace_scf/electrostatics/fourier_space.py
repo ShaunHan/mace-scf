@@ -449,10 +449,11 @@ def amplitude_spectrum(amplitudes, space):
     return torch.stack(((kr*cosine+ki*sine).sum(-1), (ki*cosine-kr*sine).sum(-1)), -1)
 
 
-def point_modes(values, space):
-    """Fourier modes sum_i v_i exp(-ik.r_i) / V of values (graphs, atoms) on the atoms, as (real, imag)."""
+def gaussian_modes(values, width, space):
+    """Fourier modes sum_i v_i exp(-ik.r_i) exp(-k^2 width^2/2) / V of Gaussians of a width (A) on the atoms that hold
+    the values (graphs, atoms), as (real, imag)."""
     cosine, sine = space.to_modes(values[..., None])
-    modes = space.expand(torch.cat((cosine, -sine), -1))
+    modes = space.expand(torch.cat((cosine, -sine), -1))*torch.exp(-.5*width**2*space.k2)[..., None]
     # the mean of a periodic cell, outside its selected modes
     total = torch.stack((((space.k2 == 0) & ~space.absolute[:, None])*values.sum(-1, keepdim=True),
                          torch.zeros_like(space.k2)), -1)

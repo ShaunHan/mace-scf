@@ -62,16 +62,23 @@ def applied_sawtooth(cell, pbc, external_field):
     return 0.5 * float(np.ravel(external_field) @ normal) * float(cell[axis] @ normal)
 
 
-def point_moments(modes, cell, positions, width=1.0):
-    """The moments (Bohr magnetons) of the atoms whose magnetization density, a point at every atom, lies closest to a
-    label, the FFT modes (2, nx, ny, nz) of the magnetization density of DFT: a least-squares fit of the total moment
-    and of the density smeared by width (A), the fourier_magnetization_density loss at its default width."""
+# A: the width of the Gaussian magnetization density of an atom, that of an open d shell, 0.28 in Ni to 0.33 in Fe.
+MAGNETIZATION_WIDTH = 0.3
+
+
+def atomic_moments(modes, cell, positions, width=1.0):
+    """The moments (Bohr magnetons) of the atoms whose magnetization density, a Gaussian as wide as a d shell on every
+    atom, lies closest to a label, the FFT modes (2, nx, ny, nz) of the magnetization density of DFT: a least-squares
+    fit of the total moment and of the density smeared by width (A), the fourier_magnetization_density loss at its
+    default width."""
     values = (modes[0] + 1j * modes[1]).ravel() / np.prod(modes.shape[1:]) * abs(np.linalg.det(cell))
     order = np.stack(np.meshgrid(*[np.rint(np.fft.fftfreq(n) * n) for n in modes.shape[1:]], indexing="ij"), -1)
     waves = 2 * pi * order.reshape(-1, 3) @ np.linalg.inv(cell).T
-    weight = np.exp(-0.5 * width**2 * np.square(waves).sum(-1))
+    squared = np.square(waves).sum(-1)
+    weight = np.exp(-0.5 * width**2 * squared)
     near = weight > 1e-4
-    phase = weight[near, None] * np.exp(-1j * waves[near] @ positions.T)
+    shell = np.exp(-0.5 * MAGNETIZATION_WIDTH**2 * squared[near])
+    phase = (weight[near] * shell)[:, None] * np.exp(-1j * waves[near] @ positions.T)
     target = weight[near] * values[near]
     matrix = (phase.conj().T @ phase).real
     matrix += 1e-4 * np.diag(matrix).max() * np.eye(len(matrix))
@@ -429,8 +436,8 @@ class ExtAtomicData(AtomicData):
         # the magnetic state of a training frame is that of its magnetization density, whichever DFT has found
         density = config.properties.get("fourier_magnetization_density")
         if density is not None:
-            moments = point_moments(np.asarray(density, dtype=float), np.asarray(config.cell, dtype=float),
-                                    np.asarray(config.positions))
+            moments = atomic_moments(np.asarray(density, dtype=float), np.asarray(config.cell, dtype=float),
+                                     np.asarray(config.positions))
             # where no atom has a moment it is the nonmagnetic state, exactly
             config.properties["initial_magmoms"] = moments * (np.abs(moments).max() > NONMAGNETIC)
         # collinear moments are numbers, others vectors
