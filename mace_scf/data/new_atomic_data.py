@@ -469,13 +469,13 @@ class ExtAtomicData(AtomicData):
             magnetic_forces_weight=weight("magnetic_forces"),
             hubbard_u=atomic("hubbard_u"),
         )
-        total, promoted = float(volt["total_magnetic_moment"]), float(volt["excited_electrons"]) != 0.0
-        if abs(total) > 0.0 and promoted or float(volt["excited_state"]) > 1.0 and not promoted and np.isnan(total):
-            raise ValueError("The states are those of the spin of the ground state with excited_electrons = 1, S1, or "
-                             "those of a total moment with total_magnetic_moment alone, 2 for T1; excited_state = 2, "
-                             "3, ... is the next one of either, S2 or T2")
-        if promoted:
-            volt["total_magnetic_moment"] = torch.full_like(volt["total_magnetic_moment"], float("nan"))
+        # an excited state of a total moment M is one of M/2 excited electrons, T1 and T2 of one
+        moment = torch.nan_to_num(volt["total_magnetic_moment"]).abs()
+        if config.properties.get("excited_state") is not None and float(volt["excited_electrons"]) == 0.0:
+            volt["excited_electrons"] = 0.5 * moment.to(volt["excited_electrons"])
+        if float(volt["excited_state"]) > 1.0 and float(volt["excited_electrons"]) == 0.0:
+            raise ValueError("excited_state = 2, 3, ... is a state of excited_electrons = 1: S2, S3, ..., or T2, T3, "
+                             "... with total_magnetic_moment = 2")
         return cls(
             **volt,
             edge_index=atomic_data.edge_index,

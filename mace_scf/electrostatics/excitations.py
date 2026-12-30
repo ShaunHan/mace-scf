@@ -37,8 +37,9 @@ class Excitations(nn.Module):
 
     A_i a small symmetric matrix that the atom reads from its features. So the band gaps and the interaction of
     electron-hole pairs give the excited states, as in linear-response TDDFT (Casida's equation): S1, S2, ... of a
-    molecule are n = 1, 2, ... of X = 1, and T1, T2, ... those of a total moment of 2, whose pairs have matrices of
-    their own. A solid with X excited electrons is n = 1.
+    molecule are n = 1, 2, ... of X = 1, and T1, T2, ... those of pairs with parallel spins, a total moment of 2: the
+    same minimum with matrices of their own, as the two differ by the exchange of the electron and the hole alone. A
+    solid with X excited electrons is n = 1.
 
     As orbitals, pairs have a symmetry:
 
@@ -56,23 +57,23 @@ class Excitations(nn.Module):
 
     def __init__(self, num_scalars, num_vectors, num_states, triplets=False, width=64):
         super().__init__()
-        self.num_states, self.spins = int(num_states), 1+bool(triplets)
+        self.num_states, self.triplets = int(num_states), bool(triplets)
         # scalar and vector states, and what an atom reads for them: S_i, the levels of P_i, V_i, the directions of P_i
         n, p = self.num_states+UNLABELLED, self.num_states
         self.shapes = (n, n, 1), (p, p, 1), (p, n, DIRECTIONS), (p, p, DIRECTIONS)
         self.sizes = [a*b*c for a, b, c in self.shapes]
         self.directions = nn.Linear(num_vectors, DIRECTIONS, bias=False)
         self.readout = nn.Sequential(nn.Linear(num_scalars, width), nn.SiLU(), nn.Linear(width, width), nn.SiLU(),
-                                     nn.Linear(width, self.spins*sum(self.sizes)))
+                                     nn.Linear(width, (1+self.triplets)*sum(self.sizes)))
         nn.init.normal_(self.readout[-1].weight, std=1.e-3)
         levels = torch.arange(float(n+p-1))
         start = torch.diag(levels[:n]).flatten(), torch.diag(levels[n-1:]).flatten(), torch.zeros(sum(self.sizes[2:]))
-        self.readout[-1].bias.data = torch.cat(start).repeat(self.spins)
+        self.readout[-1].bias.data = torch.cat(start).repeat(1+self.triplets)
 
     def matrices(self, scalars, vectors):
         """A_i (eV) of every atom, (..., spins, states, states), from its scalar and vector features."""
         u = self.directions(vectors.mT).mT
-        parts = self.readout(scalars).unflatten(-1, (self.spins, -1)).split(self.sizes, -1)
+        parts = self.readout(scalars).unflatten(-1, (-1, sum(self.sizes))).split(self.sizes, -1)
         s, level, v, q = (part.unflatten(-1, shape) for part, shape in zip(parts, self.shapes))
         v = torch.einsum('...spnk,...kx->...spxn', v, u).flatten(-3, -2)
         p = torch.einsum('...spqk,...kx,...ky->...spxqy', q, u/(1.+u.square().sum(-1, keepdim=True)), u)
@@ -80,10 +81,10 @@ class Excitations(nn.Module):
         a = torch.cat((torch.cat((s[..., 0], v.mT), -1), torch.cat((v, p), -1)), -2)
         return .5*UNIT*(a+a.mT)
 
-    def forward(self, matrices, pairs, number, moment=None):
+    def forward(self, matrices, pairs, number, triplet=None):
         """w_n of the state n = number (cells,) of every frame, from the matrices and the pairs (cells, atoms) of its
-        atoms. moment (cells,) is the total moment that it holds, that of a triplet, and NaN where it is free."""
-        spin = torch.zeros_like(number) if moment is None else (~moment.isnan()).long()
+        atoms. triplet (cells,) marks the frames whose pairs have a total moment."""
+        spin = torch.zeros_like(number) if triplet is None else triplet.long()
         # a frame without pairs has no states: their equal energies would have no derivatives
         rows = torch.nonzero(pairs.sum(-1) > 1.e-6)[:, 0]
         matrix = (pairs[rows].square()[..., None, None]*matrices[rows, :, spin[rows]]).sum(1)

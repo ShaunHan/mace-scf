@@ -56,8 +56,12 @@ def build_potential_response(args, model_config, train_loader, atomic_energies):
         # frames with excited electrons: their pairs with holes, and the states S_n, T_n that the frames tell apart
         excited_states=int(max(float(data.excited_state) for data in train_loader.dataset))
         if labels & {'excited_electrons', 'excited_state'} else 0,
+        triplets=any(float(data.excited_electrons) and float(data.total_magnetic_moment.nan_to_num())
+                     for data in train_loader.dataset),
         # frames with spins: the moments of the atoms are variables of the energy, coupled by exchange
-        exchange=bool(labels & {'fourier_magnetization_density', 'initial_magmoms', 'total_magnetic_moment'}),
+        exchange=bool(labels & {'fourier_magnetization_density', 'initial_magmoms'}) or any(
+            float(data.total_magnetic_moment.nan_to_num()) and not float(data.excited_electrons)
+            for data in train_loader.dataset),
         hubbard_u='hubbard_u' in labels,
         # the atoms of the elements without a formal charge, e.g. a metal, share what the others leave over
         atomic_formal_charges=[float(formal.get(int(z), 0.)) for z in model_config['atomic_numbers']],
@@ -75,6 +79,8 @@ def build_potential_response(args, model_config, train_loader, atomic_energies):
     initialize_potential_response(model, args, train_loader, args.device)
     if foundation is not None:
         start_energy_readouts(model, train_loader, args)
+    if model.excitations is not None:
+        open_bands(model, train_loader, args.device)
     condition_energy(model, train_loader, args.device)
     if args.foundation_model and args.multiheads_finetuning:
         install_replay_head(model, foundation, args)
@@ -185,6 +191,36 @@ def start_energy_readouts(model, loader, args):
                  f'energy per atom {starts[0][1]:.1f} meV and forces {starts[0][2]:.1f} meV / A with them, '
                  f'{starts[1][1]:.1f} meV and {starts[1][2]:.1f} meV / A with their last layers at zero; '
                  + ('they are kept' if keep else 'the training starts with their last layers at zero'))
+
+
+@torch.no_grad()
+def open_bands(model, loader, device, size=64, passes=3):
+    """Band opening of the start: an excited electron and its hole cost the model, on average, what the first excited
+    states of the training cost above the ground state at the same positions, measured on size frames. The bands of a
+    model that knows nothing are closed. They stay closed where a pair costs more than that already."""
+    def place(data):
+        return float(data.total_charge), (1.e3*data.positions).round().int().numpy().tobytes()
+    frames = [data for data in loader.dataset if float(data.weight*data.energy_weight)]
+    ground = {place(data): data for data in frames if not float(data.excited_electrons)}
+    pairs = [(data, ground[place(data)]) for data in frames
+             if float(data.excited_electrons) and float(data.excited_state) == 1. and place(data) in ground]
+    if not pairs:
+        return
+    panel = [pairs[i] for i in torch.linspace(0, len(pairs)-1, min(size, len(pairs))).round().long().unique()]
+    batches = torch_geometric.dataloader.DataLoader([data for state in zip(*panel) for data in state],
+                                                    batch_size=loader.batch_size, shuffle=False)
+    electrons, opening = torch.cat([data.excited_electrons.reshape(-1) for data, _ in panel]).to(device), 0.
+    for _ in range(passes):
+        errors = []
+        for batch in batches:
+            batch = batch.to(device)
+            errors.append(batch.energy-model(batch.to_dict(), compute_force=False, relax_moments=False)['energy'])
+        excited, resting = torch.cat(errors).split(len(panel))
+        wider = max(-opening, float(((excited-resting)*electrons).sum()/electrons.square().sum()))
+        model.response.species_band_opening.add_(wider)
+        opening += wider
+    logging.info(f'The bands start {opening:.2f} eV open, by the energies of {len(panel)} excited training frames above '
+                 'the ground state at the same positions')
 
 
 @torch.no_grad()

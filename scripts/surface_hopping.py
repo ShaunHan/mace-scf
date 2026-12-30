@@ -21,7 +21,7 @@ from mace_scf.calculators.volt import MACEVoltCalculator
 MODEL = "MACE_VOLT.model"
 START_XYZ = "start.xyz"  # Every frame starts one trajectory, all of one molecule, with its momenta if it has them.
 OUT = "surface_hopping"  # OUT.csv: the share of the trajectories in every state; OUT.xyz: their geometries.
-# S0, S1 and S2. A triplet, {"total_magnetic_moment": 2}, is a state of another spin and not reached here.
+# S0, S1 and S2. T1, {"excited_electrons": 1, "total_magnetic_moment": 2}, is of another spin and not reached here.
 STATES = [{}, {"excited_electrons": 1}, {"excited_electrons": 1, "excited_state": 2}]
 START_STATE = 1  # Of STATES, after the excitation.
 TIMESTEP = 0.5  # fs

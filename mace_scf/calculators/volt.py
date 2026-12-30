@@ -28,12 +28,13 @@ class MACEVoltCalculator(Calculator):
     electronic temperature in atoms.info (electronic_temperature, K, zero by default).
 
     excited_electrons in atoms.info is the number of excited electrons, any number in a solid and 1 in a molecule, whose
-    states S1, S2, ... are excited_state = 1, 2, ... (1 by default). total_magnetic_moment (Bohr magnetons) holds the
-    total moment of the cell fixed, 2 for a triplet. states gives the results of several states of the same atoms in one
-    batch. The results of an excited state also hold quasi_fermi_level_splitting, dE/dX, the quasi-Fermi level of the
-    excited electrons above that of the valence states; fermi_level, -dE/dQ at fixed excited electrons, lies between
-    them. The band gap and the DOS of an excited state are those of its ground state, and its band edges are NaN: they
-    have no Fermi level of the ground state to lie at.
+    states S1, S2, ... are excited_state = 1, 2, ... (1 by default), and T1, T2, ... with total_magnetic_moment = 2 (Bohr
+    magnetons). Without excited electrons total_magnetic_moment holds the total moment of the cell fixed, in a magnetic
+    model. states gives the results of several states of the same atoms in one batch. The results of an excited state
+    also hold quasi_fermi_level_splitting, dE/dX, the quasi-Fermi level of the excited electrons above that of the
+    valence states; fermi_level, -dE/dQ at fixed excited electrons, lies between them. The band gap and the DOS of an
+    excited state are those of its ground state, and its band edges are NaN: they have no Fermi level of the ground
+    state to lie at.
 
     The moments of a magnetic model (exchange) are variables of its energy, as in DFT. They start from
     atoms.set_initial_magnetic_moments and relax to the state they lie in, whose moments get_magnetic_moments returns;
@@ -201,8 +202,9 @@ class MACEVoltCalculator(Calculator):
 
     def states(self, atoms, states):
         """The results of the same atoms in several states, each given by its entries of atoms.info, such as
-        [{}, {'excited_electrons': 1}, {'excited_electrons': 1, 'excited_state': 2}, {'total_magnetic_moment': 2}] for
-        S0, S1, S2 and T1. Atoms without starting moments start from those of the ground state."""
+        [{}, {'excited_electrons': 1}, {'excited_electrons': 1, 'excited_state': 2},
+         {'excited_electrons': 1, 'total_magnetic_moment': 2}] for S0, S1, S2 and T1. Atoms without starting moments
+        start from those of the ground state."""
         moments, frames = None, []
         if self.magnetic and self.relax_moments and not atoms.has('initial_magmoms'):
             moments = [self.ground_moments(atoms)]*len(states)

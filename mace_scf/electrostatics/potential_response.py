@@ -102,12 +102,12 @@ class PotentialResponse(ScaleShiftMACE):
 
     A state of a frame is an occupation of these bands, of a solid as of a molecule. Its excited electrons and the
     holes that they leave are pairs, whose energies and further states S1, S2, ..., excited_state = 1, 2, ..., follow
-    from the pairs on every atom (Excitations). With exchange, the moments of the atoms are variables of the energy
-    beside the charges, and at its minima, the magnetic states of the frame, they are the moments of the bands that
-    their exchange field splits (Exchange, SpinResponse). The moments that a frame starts from (initial_magmoms) select
-    the minimum. total_magnetic_moment holds the electrons of the spin up minus those of the spin down fixed: 2 for the
-    triplets of a molecule, with excited_state = 1, 2, ... for T1, T2, ... With hubbard_u, the U of DFT+U is an input of
-    every atom (HubbardU)."""
+    from the pairs on every atom (Excitations). With a total_magnetic_moment the pairs are triplets, T1, T2, ... With
+    exchange, the moments of the atoms are variables of the energy beside the charges, and at its minima, the magnetic
+    states of the frame, they are the moments of the bands that their exchange field splits (Exchange, SpinResponse).
+    The moments that a frame starts from (initial_magmoms) select the minimum, and total_magnetic_moment without excited
+    electrons holds the electrons of the spin up minus those of the spin down fixed. With hubbard_u, the U of DFT+U is
+    an input of every atom (HubbardU)."""
 
     newton_steps, newton_tolerance = 200, 1.e-6
     # how the linear equations of the Newton steps of the minimum are solved. 'direct': by factorizing the matrix of
@@ -132,7 +132,7 @@ class PotentialResponse(ScaleShiftMACE):
                  short_range_potential=True, energy_range=ENERGY_RANGE, smearing_width=RESOLUTION,
                  band_edge_density=None, max_l=1, completion_max_l=None, vector_layers=None,
                  atomic_formal_charges=None, hybridization=False, bloch_length=BLOCH_LENGTH, exchange=False,
-                 hubbard_u=False, excited_states=0, **kwargs):
+                 hubbard_u=False, excited_states=0, triplets=False, **kwargs):
         super().__init__(keep_last_layer_irreps=True, **kwargs)
         irreps = o3.Irreps(str(self.products[0].linear.irreps_out))
         # the response reads the scalars and vectors; higher irreps of the backbone (2e, ...) feed its energy alone
@@ -166,8 +166,8 @@ class PotentialResponse(ScaleShiftMACE):
         self.exchange = Exchange(float(self.r_max), num_elements, self.response.chemical_scalar.out_features) \
             if exchange else None
         self.hubbard = HubbardU(self.atomic_numbers.tolist(), irreps.count('0e')) if hubbard_u else None
-        self.excitations = Excitations(irreps.count('0e'), irreps.count('1o'), excited_states,
-                                       triplets=exchange) if excited_states else None
+        self.excitations = Excitations(irreps.count('0e'), irreps.count('1o'), excited_states, triplets) \
+            if excited_states else None
         # the states of bonded atoms hybridize through orbitals up to the order of the moments, s and p
         self.hybridization = Hybridization(float(self.r_max), self.atomic_numbers.tolist(),
                                            self.response.chemical_scalar.out_features,
@@ -266,7 +266,7 @@ class PotentialResponse(ScaleShiftMACE):
         """Minimum of the energy of the responses at total charge charge, by damped Newton steps on its concave dual
         D(p, mu) = -p.Kp/2 - mu Q - sum_i A_i(b_i + v_i - (Kp)_i - mu). Returns the state, the energy of the response,
         the levels of the atoms and, of an excited state or a fixed total moment, their ground levels, their moments and
-        the pairs of an electron and a hole of every atom (excited), and the charges of the conduction states.
+        the pairs of an excited electron and a hole of every atom (excited), and the charges of the conduction states.
 
         With reach, the states of an atom further than reach (eV) from its neutral level keep the electrons of
         the neutral atom: the deep bands of an insulating atom stay closed, the states near the neutral level of every
@@ -436,17 +436,15 @@ class PotentialResponse(ScaleShiftMACE):
     def excited(charges, before, ground, formal, held, moment):
         """What an excited state, or that of a fixed total moment, gives of every atom, from the charges of its sites
         and those that they have in the ground state: its ground level, its electrons of the spin up less those of the
-        spin down (with a fixed total moment), and the pairs of an electron and a hole that it holds, half of the holes
-        of its states and the electrons of its conduction states, or, with a fixed total moment, half of its moment."""
+        spin down (with a fixed total moment), and the pairs of an excited electron and a hole that it holds, half of the
+        holes of its states and the electrons of its conduction states."""
         size, states = ground.shape[1], held.shape[1]
 
         def pad(values):
             return F.pad(values, (0, size-states))
         spins, moved = charges[:, :size]-formal-pad(charges[:, size:]), charges-before
         pairs = .5*(moved[:, :size]-pad(moved[:, size:]))
-        if moment is not None:
-            pairs = torch.where(moment.isnan()[:, None], pairs, .5*moment.sign()[:, None]*spins)
-        return ground, spins, pairs
+        return ground, spins, pairs if moment is None else pairs*moment.isnan()[:, None]
 
     def hybridized(self, chemical, response, level, space, data, ctx, training):
         """Energy that the orbitals of the atoms gain from hybridizing with those of bonded atoms, at the levels of the
@@ -510,11 +508,15 @@ class PotentialResponse(ScaleShiftMACE):
                 data['excited_electrons'] = electrons = electrons.reshape(-1).clone().requires_grad_(True)
             else:
                 electrons = None
-            # the total moment of the frames that hold it fixed, NaN in the others
-            total, exchange = data.get('total_magnetic_moment'), getattr(self, 'exchange', None)
+            # the total moment of a frame: that of the spins of its excited electrons and holes, triplets, or without
+            # excited electrons the one that its bands hold fixed, NaN in the others
+            total, exchange, triplet = data.get('total_magnetic_moment'), getattr(self, 'exchange', None), None
+            if total is not None and electrons is not None:
+                triplet = (electrons != 0.) & (total.reshape(-1).nan_to_num() != 0.)
+                total = total.reshape(-1).masked_fill(electrons != 0., float('nan'))
             total = None if total is None or bool(total.isnan().all()) else total.reshape(-1)
             if total is not None and exchange is None:
-                raise ValueError('total_magnetic_moment needs a model with exchange, whose energy knows the spins')
+                raise ValueError('total_magnetic_moment without excited_electrons needs a model with exchange')
             ctx = prepare_graph(data)
             positions, batch = ctx.positions, data['batch']
             node_energy, scalars, vectors = self.backbone(data, ctx)
@@ -556,12 +558,14 @@ class PotentialResponse(ScaleShiftMACE):
                     # the orbitals of an excited state hybridize as those of its ground state
                     energy = energy+self.hybridized(chemical, response, level if excitation is None else excitation[0],
                                                     space, data, ctx, training and final)
-                if excitations is not None and excitation is not None:
-                    energy = energy+excitations(matrices, excitation[2], number, total)
+                if excitations is not None and electrons is not None:
+                    energy = energy+excitations(matrices, excitation[2], number, triplet)
                 return energy, response, level, excitation, observed
             excitations, number = getattr(self, 'excitations', None), data['excited_state'].reshape(-1).long()
             if int(number.max()) > (1 if excitations is None else excitations.num_states):
                 raise ValueError(f'excited_state = {int(number.max())} needs a model trained on this state')
+            if triplet is not None and bool(triplet.any()) and not getattr(excitations, 'triplets', False):
+                raise ValueError('triplets need a model trained on triplets, with this version of the code')
             matrices = None if excitations is None else excitations.matrices(scalars, vectors)
             coupling = alone = moments = field = None
             if exchange is not None:
