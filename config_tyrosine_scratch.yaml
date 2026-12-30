@@ -1,0 +1,79 @@
+heads:
+  default:
+    arrays_keys:
+      forces: REF_forces
+    info_keys:
+      energy: REF_energy
+      total_charge: total_charge
+      excited_electrons: excited_electrons
+      excited_state: excited_state
+      total_magnetic_moment: total_magnetic_moment
+seed: 42
+device: cuda
+enable_cueq: true
+default_dtype: float64
+model: PotentialResponse
+hidden_irreps: 128x0e + 128x1o + 128x2e
+MLP_irreps: 16x0e
+num_interactions: 2
+max_ell: 3
+correlation: 3
+num_radial_basis: 8
+num_cutoff_basis: 5
+r_max: 5.0
+compute_avg_num_neighbors: true
+atomic_multipoles_max_l: 1
+atomic_multipoles_smearing_width: 1.5
+kspace_cutoff_factor: 1.0
+hybridization: true
+batch_size: 16
+valid_batch_size: 32
+lr: 0.01
+optimizer: adamw
+amsgrad: true
+scheduler: ExponentialLR
+lr_scheduler_gamma: 1.0
+weight_decay: 5.0e-7
+field_block_weight_decay: 0.01
+fan_in_rates: true
+ema: true
+ema_decay: 0.99
+clip_grad: 10.0
+eval_interval: 1
+patience: 1000
+max_num_epochs: 30
+restart_latest: false
+save_cpu: true
+keep_checkpoints: true
+save_all_checkpoints: false
+error_table: FullRMSE
+valid_set_seed: 7777
+checkpoints_dir: checkpoints
+log_dir: logs
+results_dir: results
+model_dir: models
+train_schedule:
+  0:
+    name: stage1
+    start: 0
+    end: 14
+    lr: 0.01
+    loss:
+      energy_per_atom: 4000.0
+      forces: 100.0
+  1:
+    name: stage2
+    start: 15
+    end: 23
+    lr: 0.001
+    loss:
+      energy_per_atom: 10000.0
+      forces: 100.0
+  2:
+    name: stage3
+    start: 24
+    end: 29
+    lr: 0.0001
+    loss:
+      energy_per_atom: 40000.0
+      forces: 100.0
