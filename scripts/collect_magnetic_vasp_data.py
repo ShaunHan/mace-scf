@@ -103,20 +103,22 @@ def dos_label(kpoints, parameters, fermi):
     return dos
 
 
-def hubbard_u(outdir):
-    """U - J (eV) of every atom, 0 without +U. VASP has one U for each species, and a run can split an element into
-    several species."""
+def species_data(outdir):
+    """The valence electrons and U - J (eV, 0 without +U) of every atom, from the species in vasprun.xml. VASP has one
+    U for each species, and a run can split an element into several species."""
     for _, node in ElementTree.iterparse(str(outdir / "vasprun.xml")):
         if node.tag == "incar":
             incar = {tag.get("name"): (tag.text or "").split() for tag in node}
         elif node.tag == "array" and node.get("name") == "atoms":
             species = [int(row[1].text) - 1 for row in node.iter("rc")]
+        elif node.tag == "array" and node.get("name") == "atomtypes":
+            valences = np.array([float(row[3].text) for row in node.iter("rc")])
             break
     if incar.get("LDAU") != ["T"]:
-        return np.zeros(len(species))
+        return valences[species], np.zeros(len(species))
     u = np.array(incar["LDAUU"], dtype=float) - np.array(incar.get("LDAUJ", 0), dtype=float)
     u[np.array(incar.get("LDAUL", 2), dtype=int) < 0] = 0.0
-    return u[species]
+    return valences[species], u[species]
 
 
 def aligned_energy(energy, atoms):
@@ -325,10 +327,9 @@ def collect_job(outdir):
         print(f"Skipping {outdir}: force exceeds FMAX_TOL")
         return None
 
-    outcar = Outcar(str(outdir / "OUTCAR"))
-    outcar.read_pseudo_zval()
-    charge = sum(outcar.zval_dict[s] for s in atoms.get_chemical_symbols()) - parameters["nelect"]
-    fermi = float(outcar.efermi)
+    valences, hubbard_u = species_data(outdir)
+    charge = valences.sum() - parameters["nelect"]
+    fermi = float(Outcar(str(outdir / "OUTCAR")).efermi)
     if not np.isfinite(charge) or not np.isfinite(fermi):
         raise ValueError(f"Nonfinite charge/Fermi level: {outdir}")
     text = (outdir / "OUTCAR").read_text(errors="replace")
@@ -369,7 +370,7 @@ def collect_job(outdir):
     atoms.calc = None
     atoms.set_constraint()
     atoms.arrays["vasp_forces"] = forces
-    atoms.arrays["hubbard_u"] = hubbard_u(outdir)
+    atoms.arrays["hubbard_u"] = hubbard_u
     # The Fermi level and the band gap come from the eigenvalues at zero temperature, so that no smearing changes
     # them. A neutral cell with a gap above 0.1 eV has its Fermi level in the middle of the gap (VASP's EFERMI =
     # MIDGAP), so that its band edges lie half the band gap below and above the Fermi level; a neutral metal has
@@ -417,7 +418,6 @@ def collect_job(outdir):
         z = ((fractions - center + 0.5) % 1.0 - 0.5) * length
         z[np.isclose(fractions, correction, rtol=0, atol=1e-12)] = 0.0
         ion_z = ((atoms.get_scaled_positions(wrap=False)[:, axis] - center + 0.5) % 1.0 - 0.5) * length
-        valences = [outcar.zval_dict[s] for s in atoms.get_chemical_symbols()]
         moment = np.dot(valences, ion_z) - atoms.get_volume() * np.mean(planar * z)
         atoms.info["vasp_dipole"] = float(moment) * normal
     if DENSITY_SIGMAS:
