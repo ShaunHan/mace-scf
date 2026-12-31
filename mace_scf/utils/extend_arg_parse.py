@@ -68,6 +68,9 @@ def extended_arg_parser() -> argparse.ArgumentParser:
         type=strict_str2bool,
         default=True
     )
+    # the head of the foundation model that gives the energies of the atoms without a Hubbard U (HubbardU), a functional
+    # without +U; foundation_head gives those of all others. None: foundation_head for every atom
+    parser.add_argument("--foundation_head_without_u", type=str, default=None)
     parser.add_argument("--atomic_multipoles_max_l", type=int, default=1)
     parser.add_argument("--atomic_multipoles_smearing_width", type=float, default=1.5)
     parser.add_argument("--kspace_cutoff_factor", type=float, default=1.0)

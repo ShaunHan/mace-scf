@@ -233,6 +233,9 @@ def get_param_options(model, args):
             decay_interactions[name] = param
         else:
             no_decay_interactions[name] = param
+    readouts = list(model.readouts.parameters())
+    if getattr(model, "hubbard", None) is not None:
+        readouts += model.hubbard.readouts.parameters()
 
     param_options = dict(
         params=[
@@ -258,7 +261,7 @@ def get_param_options(model, args):
             },
             {
                 "name": "readouts",
-                "params": model.readouts.parameters(),
+                "params": readouts,
                 "weight_decay": 0.0,
             },
         ],
@@ -266,6 +269,11 @@ def get_param_options(model, args):
         amsgrad=args.amsgrad,
         betas=(args.beta, args.beta_two),
     )
+    if args.foundation_model:
+        # the layers of the foundation model do not decay to zero but to their start; its readouts are free
+        for group in param_options["params"]:
+            if group["name"] != "readouts":
+                group.update(weight_decay=args.weight_decay, to_start=True)
 
     if args.model == "LocalSplitCharges":
         param_options["params"].append(
@@ -329,7 +337,8 @@ def get_param_options(model, args):
         for part in filter(None, (model.response, model.hybridization, model.exchange, model.hubbard,
                                   model.excitations)):
             for name, p in part.named_parameters():
-                groups["response" if name.endswith("weight") and p.ndim >= 2 else "response_references"].append(p)
+                if not any(p is readout for readout in readouts):
+                    groups["response" if name.endswith("weight") and p.ndim >= 2 else "response_references"].append(p)
         for group, params in groups.items():
             param_options["params"].append(
                 {
@@ -388,24 +397,32 @@ def get_param_rates(model, args):
 
 
 class AdamWWithRates(torch.optim.AdamW):
-    """AdamW in which some parameters step at a fraction of the rate of their group.
+    """AdamW in which parameters can step at a fraction of the rate of their group and groups can decay to their start.
 
-    rates maps id(parameter) to its factor f: the parameter steps at f times the learning rate of its group, with the
-    weight decay of its group divided by f, so that it decays per step as its group does. The factors stay out of the
-    optimizer state, whose groups are those of torch.optim.AdamW.
+    rates maps id(parameter) to its factor f: the parameter steps at f times the learning rate of its group, and decays
+    per step as its group does. A group with to_start, the layers of a foundation model, decays to its weights at the
+    start and not to zero, which would forget them (L2-SP, Li et al., arXiv 1802.01483). They leave the foundation model
+    as far as the frames agree on it, and the noise of single labels is not learned, for any number of epochs. The
+    factors and the start stay out of the optimizer state, whose groups are those of torch.optim.AdamW.
     """
 
     def __init__(self, params, rates, **options):
         super().__init__(params, **options)
         self.rates = dict(rates)
+        self.start = [[p.detach().clone() for p in group["params"]] if group.get("to_start") else None
+                      for group in self.param_groups]
 
+    @torch.no_grad()
     def step(self, closure=None):
         groups, split = self.param_groups, []
-        for group in groups:
+        for group, start in zip(groups, self.start):
+            if start:
+                torch._foreach_lerp_(group["params"], start, group["lr"]*group["weight_decay"])
+            decay = 0. if start else group["weight_decay"]
             factors = {}
             for p in group["params"]:
                 factors.setdefault(self.rates.get(id(p), 1.), []).append(p)
-            split += [{**group, "params": params, "lr": group["lr"]*f, "weight_decay": group["weight_decay"]/f}
+            split += [{**group, "params": params, "lr": group["lr"]*f, "weight_decay": decay/f}
                       for f, params in factors.items()]
         self.param_groups = split
         try:

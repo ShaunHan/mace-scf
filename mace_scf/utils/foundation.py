@@ -19,11 +19,13 @@ from mace_scf.electrostatics.loss import WeightedLoss
 
 def build_potential_response(args, model_config, train_loader, atomic_energies):
     reserve_solvers(args.device)
-    foundation, vector_layers = None, None
+    foundation = without_u = vector_layers = None
     if args.foundation_model:
         foundation = torch.load(args.foundation_model, map_location='cpu', weights_only=False)
         foundation = foundation.to(dtype=torch.get_default_dtype())
         if len(getattr(foundation, 'heads', ['Default'])) != 1:
+            if args.foundation_head_without_u:
+                without_u = select_head(deepcopy(foundation), args.foundation_head_without_u)
             select_head(foundation, args.foundation_head)
         model_config.update(hidden_irreps=o3.Irreps(str(foundation.products[0].linear.irreps_out)),
                             num_interactions=len(foundation.interactions))
@@ -71,8 +73,12 @@ def build_potential_response(args, model_config, train_loader, atomic_energies):
     # how frames of many atoms are solved, in training and in the saved model
     model.newton_linear_solver = getattr(args, 'newton_linear_solver', 'direct')
     model.hybridization_solver = getattr(args, 'hybridization_solver', 'dense')
+    if model.hubbard is not None:
+        # the U that an atom of every element has in an oxide
+        for frame in train_loader.dataset:
+            model.hubbard.values.clamp_(min=(frame.node_attrs*frame.hubbard_u[:, None]).amax(0).to(args.device))
     if foundation is not None:
-        adopt_foundation(model, foundation)
+        adopt_foundation(model, foundation, without_u)
     if args.enable_cueq:
         # before the passes over the training frames below, which need less memory with it
         accelerate_backbone(model, args.device)
@@ -109,10 +115,18 @@ def select_head(foundation, name):
     foundation.scale_shift.shift = foundation.scale_shift.shift[index:index+1].clone()
     foundation.heads = [name]
     logging.info(f'Head {name} of the foundation model selected, of {heads}')
+    return foundation
 
 
-def adopt_foundation(model, foundation):
-    """The backbone and energy readouts of the foundation, its element basis kept by a one-hot map."""
+def last_layers(readouts):
+    """The parameters of the last layer of every energy readout."""
+    return [parameter for readout in readouts
+            for parameter in [child for child in readout.children() if list(child.parameters())][-1].parameters()]
+
+
+def adopt_foundation(model, foundation, without_u=None):
+    """The backbone and energy readouts of the foundation, its element basis kept by a one-hot map. Atoms without a
+    Hubbard U get the readouts of without_u, another head of the foundation, where it is given."""
     source = foundation.atomic_numbers.tolist()
     target = model.atomic_numbers.tolist()
     if set(target)-set(source):
@@ -128,6 +142,11 @@ def adopt_foundation(model, foundation):
                  'readouts', 'scale_shift'):
         setattr(model, name, deepcopy(getattr(foundation, name)).to(device))
     model.radial_embedding.requires_grad_(False)
+    if model.hubbard is not None:
+        source_head = without_u or foundation
+        model.hubbard.readouts = deepcopy(source_head.readouts).to(device)
+        for parameter in last_layers(model.hubbard.readouts):
+            parameter.data.mul_(float(source_head.scale_shift.scale)/float(foundation.scale_shift.scale))
     # the screened nuclear repulsion of the foundation, if it has one, and none of the model's own otherwise
     model.pair_repulsion = bool(getattr(foundation, 'pair_repulsion', False))
     if model.pair_repulsion:
@@ -172,8 +191,7 @@ def start_energy_readouts(model, loader, args):
     terms = args.train_schedule[0]['loss']
     energy_weight, forces_weight = (float(terms.get(key, {'weight': 0.})['weight'])
                                     for key in ('energy_per_atom', 'forces'))
-    last = [parameter for readout in model.readouts
-            for parameter in [child for child in readout.children() if list(child.parameters())][-1].parameters()]
+    last = last_layers([*model.readouts, *(model.hubbard.readouts if model.hubbard is not None else ())])
     adopted = [parameter.detach().clone() for parameter in last]
     starts = []
     for zero in (False, True):
@@ -236,9 +254,6 @@ def condition_energy(model, loader, device):
         zeros.to(device).reshape_as(model.atomic_energies_fn.atomic_energies))
     if len(slopes):
         model.hubbard.zeros.add_(slopes.to(device))
-        # the U that an atom of every element has in an oxide, for simulations that leave it to the model
-        for frame in loader.dataset:
-            model.hubbard.values.clamp_(min=(frame.node_attrs*frame.hubbard_u[:, None]).amax(0).to(device))
     logging.info(f'Energy zeros (E0s) shifted by {zeros.tolist()} eV'
                  + (f', per eV of the Hubbard U by {slopes.tolist()} eV' if len(slopes) else '')
                  + f', the least-squares fit to the {len(before)} '

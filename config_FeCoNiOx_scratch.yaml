@@ -40,7 +40,7 @@ optimizer: adamw
 amsgrad: false
 scheduler: ExponentialLR
 lr_scheduler_gamma: 1.0
-weight_decay: 0.001
+weight_decay: 0.05
 field_block_weight_decay: 0.01
 ema: true
 ema_decay: 0.999
@@ -109,7 +109,7 @@ train_schedule:
     end: 249
     lr: 0.001
     loss:
-      energy_per_atom: 10000.0
+      energy_per_atom: 1000.0
       forces: 1000.0
       dipole: 500.0
       fourier_density:
@@ -129,9 +129,9 @@ train_schedule:
     name: stage4
     start: 250
     end: 349
-    lr: 0.0005
+    lr: 0.001
     loss:
-      energy_per_atom: 10000.0
+      energy_per_atom: 1000.0
       forces: 1000.0
       dipole: 500.0
       fourier_density:
@@ -151,9 +151,9 @@ train_schedule:
     name: stage5
     start: 350
     end: 400
-    lr: 0.0001
+    lr: 0.001
     loss:
-      energy_per_atom: 10000.0
+      energy_per_atom: 1000.0
       forces: 1000.0
       dipole: 500.0
       fourier_density:

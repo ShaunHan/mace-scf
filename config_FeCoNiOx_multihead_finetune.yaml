@@ -34,7 +34,7 @@ optimizer: adamw
 amsgrad: false
 scheduler: ExponentialLR
 lr_scheduler_gamma: 1.0
-weight_decay: 0.001
+weight_decay: 1.0  # of the layers of the foundation model, to their start
 field_block_weight_decay: 0.01
 ema: true
 ema_decay: 0.999
@@ -53,7 +53,8 @@ log_dir: logs
 results_dir: results
 model_dir: models
 foundation_model: /fs/cephfs/data/qm_inorganics/mace_models/mace-mh-1.model
-foundation_head: omat_pbe
+foundation_head: omat_pbe  # PBE+U, of the atoms with hubbard_u
+foundation_head_without_u: matpes_r2scan  # no +U, of the metal atoms with hubbard_u 0
 multiheads_finetuning: true
 pt_train_file: omat
 train_schedule:
@@ -121,7 +122,7 @@ train_schedule:
     interactions_no_decay_lr: 0.0001
     products_lr: 0.0001
     loss:
-      energy_per_atom: 10000.0
+      energy_per_atom: 1000.0
       forces: 1000.0
       dipole: 100.0
       fourier_density:
@@ -142,9 +143,13 @@ train_schedule:
     name: stage3
     start: 150
     end: 199
-    lr: 0.00001
+    lr: 0.001
+    embedding_lr: 0.0001
+    interactions_decay_lr: 0.0001
+    interactions_no_decay_lr: 0.0001
+    products_lr: 0.0001
     loss:
-      energy_per_atom: 10000.0
+      energy_per_atom: 1000.0
       forces: 1000.0
       dipole: 500.0
       fourier_density:
@@ -165,9 +170,13 @@ train_schedule:
     name: stage4
     start: 200
     end: 400
-    lr: 0.00001
+    lr: 0.001
+    embedding_lr: 0.0001
+    interactions_decay_lr: 0.0001
+    interactions_no_decay_lr: 0.0001
+    products_lr: 0.0001
     loss:
-      energy_per_atom: 10000.0
+      energy_per_atom: 1000.0
       forces: 1000.0
       dipole: 500.0
       fourier_density:

@@ -166,7 +166,7 @@ class PotentialResponse(ScaleShiftMACE):
             completion_max_l=self.completion_max_l, vector_layers=vector_layers)
         self.exchange = Exchange(float(self.r_max), num_elements, self.response.chemical_scalar.out_features) \
             if exchange else None
-        self.hubbard = HubbardU(self.atomic_numbers.tolist(), irreps.count('0e')) if hubbard_u else None
+        self.hubbard = HubbardU(self.atomic_numbers.tolist(), irreps.count('0e'), self.readouts) if hubbard_u else None
         self.excitations = Excitations(irreps.count('0e'), irreps.count('1o'), excited_states, triplets) \
             if excited_states else None
         # the states of bonded atoms hybridize through orbitals up to the order of the moments, s and p
@@ -225,9 +225,14 @@ class PotentialResponse(ScaleShiftMACE):
                                          first_layer=(i == 0))
             node_feats_list.append(product(node_feats=node_feats, sc=sc, node_attrs=node_attrs))
             node_feats = node_feats_list[-1]
-        energies = [readout(node_feats_list[-1 if len(self.readouts) == 1 else i], node_heads)[num_atoms_arange, node_heads]
-                    for i, readout in enumerate(self.readouts)]
-        node_energy = self.scale_shift(torch.stack(energies).sum(0), node_heads)
+
+        def local_energy(readouts):
+            return torch.stack([readout(node_feats_list[-1 if len(readouts) == 1 else i], node_heads)[
+                num_atoms_arange, node_heads] for i, readout in enumerate(readouts)]).sum(0)
+        node_energy = local_energy(self.readouts)
+        if getattr(hubbard, 'readouts', None) is not None:
+            node_energy = torch.lerp(local_energy(hubbard.readouts), node_energy, hubbard.share(data))
+        node_energy = self.scale_shift(node_energy, node_heads)
         node_energy = node_energy+self.atomic_energies_fn(data['node_attrs'])[num_atoms_arange, node_heads]
         if hubbard is not None:
             node_energy = node_energy+hubbard.energies(data)
