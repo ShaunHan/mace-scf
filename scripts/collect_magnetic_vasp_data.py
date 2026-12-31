@@ -3,7 +3,12 @@
 The workflow is that of collect_vasp_data.py. In addition, a spin-polarized run (ISPIN = 2) has its magnetization
 density, which says in which magnetic state the frame is, and every atom its hubbard_u, U - J in eV, 0 without +U.
 Several magnetic states of one geometry are several frames. vasp_free_energy is the energy of the run, and
-vasp_aligned_free_energy counts it from the zero of PBE: the energy to train on when a data set has PBE and PBE+U."""
+vasp_aligned_free_energy counts it from the zero of PBE: the energy to train on when a data set has PBE and PBE+U.
+
+dft_restarts_FeCoNiOx.py also leaves the higher solutions of PBE+U that it found for a frame. They are frames too, of
+config_type bulk_metastable or slab_metastable. The training file has them, so that a model learns how energy and forces
+change with the state. The validation file has the lowest solutions only, and the metastable ones of its structures are
+in a file of their own, a test_file."""
 from pathlib import Path
 from xml.etree import ElementTree
 import json
@@ -40,14 +45,22 @@ HUBBARD_SHIFT = {"V": (3.25, -1.7), "Cr": (3.7, -1.999), "Mn": (3.9, -1.668), "F
 OUT_XYZ = BASE_PATH / "combined_VASP_shifted.xyz"
 OUT_TRAIN_XYZ = BASE_PATH / "combined_VASP_shifted_train.xyz"
 OUT_VALID_XYZ = BASE_PATH / "combined_VASP_shifted_valid.xyz"
+OUT_METASTABLE_XYZ = BASE_PATH / "combined_VASP_shifted_valid_metastable.xyz"
 
 
 def get_output_dirs():
+    """The folder of every frame, followed by those of its metastable states, which are inside it."""
     folders = sorted((p for p in BASE_PATH.glob("vasp_*") if p.is_dir()),
                      key=lambda p: int(p.name.split("_")[1]))
-    return [folder / f"output_{i}" for folder in folders for i in range(CHUNK_SIZE)
-            if int(folder.name.split("_")[1]) + i not in SKIP_IDS
-            and (folder / f"output_{i}").is_dir()]
+    frames = [folder / f"output_{i}" for folder in folders for i in range(CHUNK_SIZE)
+              if int(folder.name.split("_")[1]) + i not in SKIP_IDS
+              and (folder / f"output_{i}").is_dir()]
+    paths = []
+    for frame in frames:
+        states = frame / "states.json"
+        names = json.loads(states.read_text())["energies"] if states.is_file() else ()
+        paths += [frame, *(frame / name for name in names if (frame / name).is_dir())]
+    return paths
 
 
 def read_grid(path, atoms, reader, part="total"):
@@ -379,8 +392,9 @@ def collect_job(outdir):
     edges = vbm_cbm(kpoints)
     neutral = abs(charge) < 1e-6
     gapped = neutral and edges is not None and edges[1] - edges[0] > 0.1
+    folder = outdir.relative_to(BASE_PATH).parts
     atoms.info = {
-        "config_type": "slab" if slab else "bulk",
+        "config_type": ("slab" if slab else "bulk") + ("_metastable" if len(folder) > 2 else ""),
         "vasp_free_energy": float(energy),
         "vasp_aligned_free_energy": aligned_energy(energy, atoms),
         "vasp_efermi": 0.5 * (edges[0] + edges[1]) if gapped else fermi,
@@ -440,7 +454,7 @@ def collect_job(outdir):
         add_fourier_targets(atoms, data["fourier_potential"], POTENTIAL_SIGMAS, "vasp_phi")
         add_fourier_targets(atoms, data["fourier_proto_potential"], POTENTIAL_SIGMAS, "vasp_proto_phi")
     print(f"Collected {outdir}")
-    return atoms, outdir.parent.name, outdir
+    return atoms, folder[0], outdir
 
 
 def same_results(atoms, other):
@@ -539,8 +553,12 @@ def collect():
     print(f"{len(paths)} jobs: {len(paths) - collected} skipped by the checks above, "
           f"{collected - len(records)} repeats dropped, {len(records)} kept")
     train, valid = split_configs(records)
-    for path, configs in ((OUT_XYZ, [a for a, _ in records]),
-                          (OUT_TRAIN_XYZ, train), (OUT_VALID_XYZ, valid)):
+    metastable = [atoms for atoms in valid if atoms.info["config_type"].endswith("_metastable")]
+    valid = [atoms for atoms in valid if not atoms.info["config_type"].endswith("_metastable")]
+    for path, configs in ((OUT_XYZ, [a for a, _ in records]), (OUT_TRAIN_XYZ, train), (OUT_VALID_XYZ, valid),
+                          (OUT_METASTABLE_XYZ, metastable)):
+        if not configs:
+            continue
         write(str(path), configs, format="extxyz", write_results=False)
         print(f"Wrote {len(configs)} configurations to {path}")
 
