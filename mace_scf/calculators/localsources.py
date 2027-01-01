@@ -10,6 +10,7 @@ from ase.stress import full_3x3_to_voigt_6_stress
 
 import mace.data
 import mace_scf.data
+from mace_scf.electrostatics.applied_potential import SLAB_KEYS
 from mace_scf.electrostatics.compiled_localsources import (
     build_compiled_local_source_evaluator,
 )
@@ -127,6 +128,8 @@ class _MACELocalSourceCalculator(Calculator):
             external_field_key=external_field_key,
             fermi_level_key=fermi_level_key,
         )
+        if hasattr(self.model, "applied_potential"):
+            self.keyspec.update(info_keys={key: key for key in SLAB_KEYS})
         self.compiled_evaluator = None
         if self.use_compile:
             self.compiled_evaluator = build_compiled_local_source_evaluator(

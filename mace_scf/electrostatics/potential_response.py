@@ -1,25 +1,23 @@
 import functools
 import logging
 
-import ase.io
 import numpy as np
 import torch
 from e3nn import o3
 from graph_longrange.gto_utils import gto_basis_kspace_cutoff
-from graph_longrange.utils import FIELD_CONSTANT
 from mace.modules import ScaleShiftMACE
 from mace.modules.utils import prepare_graph
 from mace.tools.scatter import scatter_sum
 from torch.nn import functional as F
 
+from .applied_potential import FORM_FACTOR_GRID, initialize_levels
 from .atomic_response import (ENERGY_RANGE, ENERGY_ROOM, INSULATING_LEVEL_RANGE, RESOLUTION, AtomicResponse,
                               gaussian_step, thermal_widths)
-from .exchange import Exchange, SpinResponse, largest, self_consistent, splitting_of, starting_states
-from .excitations import Excitations
-from .fourier_space import (FORM_FACTOR_GRID, FourierSpace, amplitude_spectrum, coefficient_contributions,
-                            component_orders, conduction_density, conduction_projection, gaussian_modes,
-                            moment_projection, upstream_basis)
-from .hubbard import HubbardU
+from .electronic_states import (Excitations, Exchange, HubbardU, SpinResponse, largest, self_consistent, splitting_of,
+                                starting_states)
+from .fourier_space import (FourierSpace, amplitude_spectrum, coefficient_contributions, component_orders,
+                            conduction_density, conduction_projection, gaussian_modes, moment_projection,
+                            upstream_basis)
 from .hybridization import BLOCH_LENGTH, Hybridization
 from .iterative import minimum as iterative_minimum
 from ..data.new_atomic_data import MAGNETIZATION_WIDTH
@@ -119,7 +117,7 @@ class PotentialResponse(ScaleShiftMACE):
     # how the orbital term sums the energies of its states. 'dense': by diagonalizing the matrix of all orbitals of a
     # frame, whose cost grows with the cube of its atoms. 'sparse': from the sets of bonded atoms of a frame, each on
     # its own, the large ones without a diagonalization (Hybridization.spectral_sums): the same sum, to the tolerance
-    # of sparse_spectrum, for frames of many atoms
+    # of its pole expansion, for frames of many atoms
     hybridization_solver = 'dense'
     # the structure factors of the iterative solver: 'tables' of the cosines and sines of every atom at every plane
     # wave, a 'mesh' with fast Fourier transforms (FourierMesh), whose cost grows with the atoms and the volume and
@@ -721,53 +719,6 @@ class PotentialResponse(ScaleShiftMACE):
         }
 
 
-def fit_neutral_atoms(frames):
-    """phi_Z(k) of every element, a sum of Gaussians fitted to the proto potentials, the potentials of the superposed
-    neutral atoms, of frames (cell, positions, numbers, proto modes). phi_Z(0) is the potential integral of the atom."""
-    chosen, seen = [], {}
-    for cell, positions, numbers, proto in frames:
-        numbers = np.asarray(numbers, int)
-        if len(chosen) < 32 or any(seen.get(int(z), 0) < 4 for z in numbers):
-            chosen.append((np.asarray(cell, float), np.asarray(positions, float), numbers, np.asarray(proto, float)))
-            for z in set(numbers.tolist()):
-                seen[z] = seen.get(z, 0)+1
-    if not chosen:
-        raise ValueError('No frame carries fourier_proto_potential')
-    elements = sorted(seen)
-    bandwidth = min(np.pi*(n-1)/np.linalg.norm(a) for cell, *_, proto in chosen for n, a in zip(proto.shape[1:], cell))
-    # from the resolution of the grids to the size of the largest atoms
-    widths = np.geomspace(.7/bandwidth, 4., 16)
-    size = len(elements)*len(widths)
-    gram, rhs, square = np.zeros((size, size)), np.zeros(size), 0.
-    for cell, positions, numbers, proto in chosen:
-        shape = proto.shape[1:]
-        modes = np.stack(np.meshgrid(*[np.rint(np.fft.fftfreq(n)*n) for n in shape], indexing='ij'), -1).reshape(-1, 3)
-        waves = 2*np.pi*modes@np.linalg.inv(cell).T
-        k2 = np.square(waves).sum(-1)
-        use = (k2 > 0) & (k2 <= bandwidth**2)
-        if not use.any():
-            continue
-        values = (proto[0]+1j*proto[1]).reshape(-1)[use]/np.prod(shape)
-        structure = np.stack([np.exp(-1j*waves[use]@positions[numbers == z].T).sum(-1) for z in elements], -1)
-        radial = np.exp(-.5*k2[use, None]*widths**2)
-        design = (structure[:, :, None]*radial[:, None, :]).reshape(len(values), -1)/abs(np.linalg.det(cell))
-        a, b = np.concatenate([design.real, design.imag]), np.concatenate([values.real, values.imag])
-        gram += a.T@a
-        rhs += a.T@b
-        square += b@b
-    weight = 1.e-4*np.sqrt(np.diag(gram)).mean()
-    solution = np.linalg.solve(gram+weight**2*np.eye(size), rhs)
-    residual = float(np.sqrt(max(square-2*solution@rhs+solution@gram@solution, 0.)/square))
-    if residual > 1.e-2:
-        raise ValueError(f'fourier_proto_potential does not match the atoms of its frames (residual {residual:.2g})')
-    coefficients = solution.reshape(len(elements), len(widths))
-    integrals = dict(zip(elements, coefficients.sum(1).tolist()))
-    rows = dict(zip(elements, coefficients@np.exp(-.5*FORM_FACTOR_GRID[None]**2*widths[:, None]**2)/FIELD_CONSTANT))
-    logging.info(f'Neutral atoms of {elements} from {len(chosen)} proto potentials (residual {residual:.1e}), '
-                 f'potential integrals {[round(integrals[z], 2) for z in elements]} eV A^3')
-    return integrals, rows
-
-
 def states_range(dataset):
     """How far (eV) the states of every atom reach to either side: ENERGY_ROOM beyond the farthest state that the
     labels of the training frames hold from the Fermi level, by their density of states or half their band gap (HOMO
@@ -810,64 +761,12 @@ def band_edge_readings(dataset, width):
 
 
 def initialize_potential_response(model, args, train_loader, device):
-    """Neutral atoms, Fermi level offset, band edge count and feature units of the response from the training data.
-
-    The potential integrals of the neutral atoms are fitted to the proto potentials (fourier_proto_potential), or
-    without them to the Fermi level and vacuum potential labels. Like the energy zeros, these constants are least-squares
-    fits to the labels of the training frames, made whether or not a stage trains the labels, and they stay fixed in the
-    training, so that a model trained on energies and forces alone reads its levels in the gauge of its DFT data.
-    """
+    """Neutral atoms, Fermi level offset (initialize_levels), band edge count and feature units of the response from the
+    training data. Like the energy zeros, the neutral atoms and the offset are least-squares fits to the labels of the
+    training frames, made whether or not a stage trains the labels, and they stay fixed in the training, so that a model
+    trained on energies and forces alone reads its levels in the gauge of its DFT data."""
     dataset = train_loader.dataset
-    key = next(iter(args.heads.values()))['info_keys'].get('fourier_proto_potential')
-    frames = []
-    if key is not None:
-        for atoms in ase.io.iread(args.train_file, index=':'):
-            if key in atoms.info:
-                frames.append((atoms.cell.array, atoms.positions, atoms.numbers, atoms.info[key]))
-            if len(frames) >= 64:
-                break
-    if not frames and any(float(data.counter_charge) != 0. for data in dataset):
-        raise ValueError('Frames with a counter charge need the neutral atoms of every element: give the proto '
-                         'potentials of the training frames as fourier_proto_potential in info_keys')
-    fermi, vacuum = [], []
-    for data in dataset:
-        # a molecule or a wire has the potential of the vacuum as its zero, no potential integrals of its atoms
-        slab_or_bulk = float(data.pbc.reshape(-1).sum() >= 2)
-        volume = abs(float(torch.linalg.det(data.cell.reshape(3, 3).double())))
-        density = (slab_or_bulk*data.node_attrs.sum(0).double()/volume).tolist()
-        if float(data.fermi_level_weight) > 0.:
-            fermi.append((density, float(data.fermi_level)))
-        if float(data.vacuum_potential_weight) > 0.:
-            vacuum.append((density, float(data.vacuum_potential)))
-    # an offset set by hand is kept
-    offset = float(model.fermi_level_offset)
-    computed = abs(offset-np.mean([label for _, label in fermi])) < 1.e-6 if fermi else offset == 0.
-    with torch.no_grad():
-        if frames:
-            integrals, rows = fit_neutral_atoms(frames)
-            for i, z in enumerate(model.atomic_numbers.tolist()):
-                model.vacuum_reference_integrals[i] = -integrals.get(z, 0.)
-                if z in rows:
-                    model.neutral_atom_form_factors[i] = torch.as_tensor(rows[z])
-            if computed and fermi:
-                reference = float(np.mean([np.dot(density, model.vacuum_reference_integrals.tolist())
-                                           for density, _ in fermi]))
-                model.fermi_level_offset.fill_(float(np.mean([label for _, label in fermi]))-reference)
-                logging.info(f'Fermi level offset {float(model.fermi_level_offset):.4f} V: the mean label '
-                             f'{np.mean([label for _, label in fermi]):.4f} less the mean vacuum reference '
-                             f'{reference:.4f} V')
-        elif fermi or vacuum:
-            offset = float(model.fermi_level_offset)
-            a = np.array([[float(computed), *density] for density, _ in fermi]+[[0., *density] for density, _ in vacuum])
-            b = np.array([label-(0. if computed else offset) for _, label in fermi]+[label for _, label in vacuum])
-            solution = np.linalg.lstsq(a, b, rcond=None)[0]
-            model.vacuum_reference_integrals.copy_(torch.as_tensor(solution[1:]))
-            if computed:
-                model.fermi_level_offset.fill_(float(solution[0]))
-            logging.info(f'No proto potentials: potential integrals of the neutral atoms of '
-                         f'{model.atomic_numbers.tolist()} fitted to {len(fermi)} Fermi level and {len(vacuum)} vacuum '
-                         f'potential labels, {[round(float(x), 2) for x in solution[1:]]} V A^3, Fermi level offset '
-                         f'{float(model.fermi_level_offset):.4f} V; they stay fixed in the training')
+    initialize_levels(model, model.atomic_numbers.tolist(), args, dataset)
     if model.band_edge_density is None:
         # the count with which the states of DFT return its band gaps most closely
         frames = band_edge_readings(train_loader.dataset, model.response.dos_width)

@@ -17,7 +17,8 @@ from mace.tools.tables_utils import custom_key  as mace_table_custom_key
 # update
 from mace import data
 from ..data import ExtAtomicData
-from .train import evaluate, full_rmse_targets, thousandths
+from .full_rmse import full_rmse_targets, thousandths
+from .train import evaluate
 
 
 

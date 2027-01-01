@@ -5,6 +5,7 @@ import mace.data
 import mace_scf.data
 
 from mace.tools import torch_tools, utils, torch_geometric
+from mace_scf.electrostatics.applied_potential import SLAB_KEYS
 
 
 class MACEQEqCalculator(Calculator):
@@ -58,6 +59,8 @@ class MACEQEqCalculator(Calculator):
                 "hardness": hardness_key,
             },
         )
+        if hasattr(self.model, "applied_potential"):
+            self.keyspec_singlepoint.update(info_keys={key: key for key in SLAB_KEYS})
         self.head = self.model.heads[0] if hasattr(self.model, "heads") else "Default"
 
     def calculate(self, atoms=None, properties=None, system_changes=all_changes):

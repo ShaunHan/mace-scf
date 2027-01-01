@@ -1,3 +1,19 @@
+"""The orbital term of PotentialResponse: the energy of the states of bonded orbitals near the Fermi level, sum_i
+q(lambda_i) over the eigenvalues of their Hermitian matrices H, q = near_energy.
+
+A frame of many atoms has it without a diagonalization (solver 'sparse'). q(x) = (sqrt(x^2 + D^2) - sqrt(x^2 + d^2))/2 is
+an integral of logarithms: sqrt(x^2 + c^2) = c + (1/pi) int_c^oo rho/sqrt(rho^2 - c^2) log(1 + x^2/rho^2) drho. The sum
+over the eigenvalues of H is therefore a sum over poles i rho_p on the imaginary axis (pole_expansion),
+
+    sum_i q(lambda_i) = n (D - d)/2 + sum_p c_p (2 log|det(H - i rho_p)| - 2 n log rho_p) + t tr H^2,
+
+to a set tolerance for every eigenvalue, about 40 poles for 1e-9 eV at d = 0.001 eV. The determinants are those of
+sparse matrices: the atoms are ordered by nested dissection of their bond graph (dissection), and the matrix is
+eliminated front by front (log_determinants), all poles and wave vectors at once. The cost grows with the atoms for a
+chain, a ribbon or a tube, with their power 3/2 for a sheet or a slab and with their square for a solid bonded in three
+dimensions, in place of their cube. Derivatives follow by automatic differentiation, of any order.
+"""
+import functools
 import itertools
 import math
 
@@ -6,12 +22,9 @@ import torch
 from ase.data import covalent_radii
 from mace.modules.radial import BesselBasis, PolynomialCutoff
 from scipy.sparse import coo_matrix
-from scipy.sparse.csgraph import connected_components
+from scipy.sparse.csgraph import connected_components, dijkstra
 from torch import nn
 from torch.autograd.function import once_differentiable
-
-from .sparse_spectrum import (DIAGONALIZATION_COST, FRONT_NUMBERS, POLE_TOLERANCE, SPARSE_ORBITALS, Elimination,
-                              pole_expansion, pole_sum)
 
 # width (A) of the crystal that the Bloch phases of a periodic cell sample along each of its periodic directions
 BLOCH_LENGTH = 16.
@@ -25,6 +38,19 @@ HOPPINGS = tuple(7.62*eta for eta in (-.3, .3, .3, -.63))
 # energy is rounded where a state crosses the Fermi level: nearly sharp as in DFT, but the gradient of a force there
 # grows as one over the width
 DEPTH, ROUNDING = 1., .01
+# error (eV) of the pole expansion of the energy of a state
+POLE_TOLERANCE = 1.e-9
+# orbitals of a leaf of the dissection, and orbitals from which a set of bonded atoms is dissected at all: below, and
+# where the fronts of the dissection cost more than a diagonalization, it is diagonalized
+LEAF_ORBITALS, SPARSE_ORBITALS = 96, 768
+# cost of a diagonalization with its derivative, per orbital cubed, in units of that of a complex multiplication of the
+# elimination of a front with its derivative (measured on CPU cores)
+DIAGONALIZATION_COST = .1
+# most complex numbers of the fronts of the poles that are eliminated at once
+FRONT_NUMBERS = 2**26
+
+
+@functools.lru_cache(maxsize=64)
 
 
 def near_energy(x, rounding):
@@ -117,6 +143,206 @@ class _SpectralSum(torch.autograd.Function):
         return grad[..., None, None].to(gradient.dtype)*gradient, None
 
 
+def pole_expansion(rounding, depth, bound, tolerance=POLE_TOLERANCE):
+    """Poles rho_p and weights c_p, with the weight t of x^2, of
+        q(x) = (depth - rounding)/2 + sum_p c_p log(1 + x^2/rho_p^2) + t x^2,
+    q(x) = (sqrt(x^2 + depth^2) - sqrt(x^2 + rounding^2))/2, to tolerance for |x| <= bound.
+
+    The integral over rho from rounding to depth, and that from depth to a reach beyond which log(1 + x^2/rho^2) is
+    x^2/rho^2 (the term t x^2), by Gauss-Legendre rules in tau, rho = c cosh tau, which takes the root of the weight
+    at rho = c. The rules grow until the sum meets q on a grid of x."""
+    reach = max(4.*bound, (bound**4*depth**2/(40.*math.pi*tolerance))**.2, 2.*depth)
+    x = np.concatenate(([0.], np.geomspace(1.e-3*rounding, bound, 3000), np.linspace(0., bound, 3000)))
+    exact = .5*(np.sqrt(x**2+depth**2)-np.sqrt(x**2+rounding**2))-.5*(depth-rounding)
+    tail = (math.asin(depth/reach)/depth-math.asin(rounding/reach)/rounding)/(2.*math.pi)
+
+    def rule(lower, upper, count):
+        nodes, weights = np.polynomial.legendre.leggauss(count)
+        end = math.acosh(upper/lower)
+        tau, weights = .5*end*(nodes+1.), .5*end*weights/(2.*math.pi)
+        return lower*np.cosh(tau), tau, weights
+
+    def expansion(first, second):
+        rho, tau, weights = rule(rounding, depth, first)
+        poles, factors = [rho], [-rounding*np.cosh(tau)*weights]
+        rho, tau, weights = rule(depth, reach, second)
+        poles.append(rho)
+        factors.append((depth*np.cosh(tau)-rho/np.sqrt(rho**2-rounding**2)*depth*np.sinh(tau))*weights)
+        return np.concatenate(poles), np.concatenate(factors)
+
+    def error(first, second):
+        rho, factors = expansion(first, second)
+        return np.abs((factors*np.log1p((x[:, None]/rho)**2)).sum(1)+tail*x**2-exact).max()
+    count = 4
+    while error(count, count) > tolerance and count < 400:
+        count += 2
+    first = second = count
+    while first > 2 and error(first-1, second) <= tolerance:
+        first -= 1
+    while second > 2 and error(first, second-1) <= tolerance:
+        second -= 1
+    rho, factors = expansion(first, second)
+    return rho, factors, tail
+
+
+def dissection(graph, weights, leaf=LEAF_ORBITALS):
+    """Nested dissection of a connected graph of atoms (a symmetric sparse matrix), weights their orbitals: a tree of
+    sets of atoms, each set a separator of the two subtrees below it (a level of a breadth-first search between two
+    balanced halves), down to leaves of at most leaf orbitals. Returns its nodes, children before their parents, as
+    (atoms, children), and the fronts of the nodes: the atoms beyond a node that are bonded to an atom of its
+    subtree."""
+    graph = graph.tocsr()
+    nodes = []
+
+    def build(atoms):
+        heavy = weights[atoms].sum() > leaf and len(atoms) > 2
+        if heavy:
+            part = graph[atoms][:, atoms]
+            count, labels = connected_components(part, directed=False)
+            if count > 1:
+                # two halves of the pieces, without a separator
+                mass = np.bincount(labels, weights=weights[atoms])
+                side, sums = np.zeros(count, bool), [0., 0.]
+                for piece in np.argsort(-mass):
+                    side[piece] = sums[1] < sums[0]
+                    sums[int(side[piece])] += mass[piece]
+                own, below = atoms[:0], [atoms[~side[labels]], atoms[side[labels]]]
+            else:
+                # levels from an end of the graph
+                start = 0
+                for _ in range(2):
+                    level = dijkstra(part, directed=False, unweighted=True, indices=start)
+                    start = int(level.argmax())
+                level = level.astype(np.int64)
+                mass = np.bincount(level, weights=weights[atoms])
+                lower = np.cumsum(mass)-mass
+                smaller = np.minimum(lower, mass.sum()-lower-mass)[1:-1]
+                heavy = len(mass) > 2
+                if heavy:
+                    # the lightest level that leaves a quarter of the orbitals on either side, or the most balanced
+                    balanced = smaller >= .25*mass.sum()
+                    cut = 1+int(np.where(balanced, mass[1:-1], np.inf).argmin() if balanced.any() else smaller.argmax())
+                    own, below = atoms[level == cut], [atoms[level < cut], atoms[level > cut]]
+        if not heavy:
+            nodes.append((atoms, []))
+        else:
+            children = [build(part) for part in below]
+            nodes.append((own, children))
+        return len(nodes)-1
+    build(np.arange(graph.shape[0]))
+    order = np.empty(graph.shape[0], np.int64)
+    for index, (atoms, _) in enumerate(nodes):
+        order[atoms] = index
+    fronts = []
+    for index, (atoms, children) in enumerate(nodes):
+        near = graph[atoms].indices
+        fronts.append(np.unique(np.concatenate([near[order[near] > index]]+[
+            fronts[child][order[fronts[child]] > index] for child in children])))
+    return nodes, fronts
+
+
+class Elimination:
+    """Fronts of the elimination of a sparse matrix of the orbitals of a set of bonded atoms, by the nested dissection
+    of the atoms. rows and columns are the orbitals of the entries of the matrix, atom the atom of every orbital."""
+
+    def __init__(self, rows, columns, atom, leaf=LEAF_ORBITALS):
+        orbitals, atoms = len(atom), int(atom.max())+1
+        weights = np.bincount(atom, minlength=atoms).astype(float)
+        bonded = atom[rows] != atom[columns]
+        graph = coo_matrix((np.ones(int(bonded.sum())), (atom[rows][bonded], atom[columns][bonded])),
+                           shape=(atoms, atoms))
+        nodes, fronts = dissection(graph, weights, leaf)
+        first = np.cumsum(weights).astype(np.int64)-weights.astype(np.int64)
+
+        def orbitals_of(chosen):
+            return np.concatenate([np.arange(first[a], first[a]+int(weights[a])) for a in chosen]) if len(chosen) \
+                else np.zeros(0, np.int64)
+        # the orbitals are numbered by atom
+        if not bool((np.diff(atom) >= 0).all()):
+            raise ValueError('The orbitals of an elimination are ordered by their atoms')
+        order = np.empty(atoms, np.int64)
+        for index, (own, _) in enumerate(nodes):
+            order[own] = index
+        # an entry enters the front of the first of its two atoms to be eliminated
+        home = np.minimum(order[atom[rows]], order[atom[columns]])
+        sort = np.argsort(home, kind='stable')
+        bounds = np.searchsorted(home[sort], np.arange(len(nodes)+1))
+        place = np.full(orbitals, -1, np.int64)
+        self.steps, self.work, self.numbers = [], 0., 0
+        held = [None]*len(nodes)
+        for index, (own, children) in enumerate(nodes):
+            own, front = orbitals_of(own), orbitals_of(fronts[index])
+            held[index] = front
+            size, total = len(own), len(own)+len(front)
+            place[own], place[front] = np.arange(size), size+np.arange(len(front))
+            entries = sort[bounds[index]:bounds[index+1]]
+            merged = [(child, place[held[child]]) for child in children if len(held[child])]
+            self.steps.append((size, total, entries, place[rows[entries]]*total+place[columns[entries]], merged))
+            rest = total-size
+            # complex multiplications of the factorization, the solve and the product of a front
+            self.work += size**3/3.+size**2*rest+size*rest**2
+            self.numbers += total**2
+            place[own], place[front] = -1, -1
+        self.orbitals = orbitals
+
+    def to(self, device):
+        self.steps = [(size, total, torch.as_tensor(entries, device=device), torch.as_tensor(spot, device=device),
+                       [(child, torch.as_tensor((where[:, None]*total+where[None, :]).ravel(), device=device))
+                        for child, where in merged]) for size, total, entries, spot, merged in self.steps]
+        return self
+
+    def log_determinants(self, values, poles):
+        """log|det(H - i rho)| for the matrices H of entries values (matrices, entries), real or complex, and the
+        poles rho (poles,): (matrices, poles)."""
+        count = len(values)
+        values = values.to(torch.complex128 if values.dtype in (torch.float64, torch.complex128) else torch.complex64)
+        shift = torch.complex(torch.zeros_like(poles), poles).to(values.dtype)
+        result = poles.new_zeros(count, len(poles))
+        updates = {}
+        for index, (size, total, entries, spot, merged) in enumerate(self.steps):
+            front = values.new_zeros(count, total*total).index_add(1, spot, values[:, entries])
+            front = front[:, None].expand(-1, len(poles), -1)
+            for child, where in merged:
+                front = front.index_add(2, where, updates.pop(child).flatten(2))
+            front = front.reshape(count, len(poles), total, total)
+            if not size:
+                updates[index] = front
+                continue
+            corner = front[..., :size, :size]-shift[:, None, None]*torch.eye(size, dtype=values.dtype,
+                                                                             device=values.device)
+            factors, pivots = torch.linalg.lu_factor(corner)
+            result = result+factors.diagonal(dim1=-2, dim2=-1).abs().log().sum(-1)
+            if total > size:
+                updates[index] = front[..., size:, size:]-front[..., size:, :size]@torch.linalg.lu_solve(
+                    factors, pivots, front[..., :size, size:])
+        return result
+
+
+def pole_sum(elimination, values, squares, expansion, depth, rounding, create_graph, numbers=FRONT_NUMBERS):
+    """sum_i q(lambda_i) of the matrices of entries values (matrices, entries), squares their tr H^2, by the poles and
+    weights expansion (pole_expansion). Without create_graph, the poles are eliminated a few at a time and the graph
+    of each elimination is freed for its derivative by the entries, which the result then carries to first order: the
+    forces of a frame of many atoms; with it, the graph of every pole is kept, for the forces of the forces."""
+    rho, factors, tail = expansion
+    rho, factors = (torch.as_tensor(v, dtype=squares.dtype, device=values.device) for v in (rho, factors))
+    orbitals = elimination.orbitals
+    constant = .5*orbitals*(depth-rounding)-2.*orbitals*(factors*rho.log()).sum()
+    step = max(1, int(numbers)//max(1, len(values)*elimination.numbers))
+    if create_graph or not values.requires_grad:
+        total = sum((2.*factors[i:i+step]*elimination.log_determinants(values, rho[i:i+step])).sum(-1)
+                    for i in range(0, len(rho), step))
+        return constant+total+tail*squares
+    held = values.detach().requires_grad_(True)
+    total, slope = 0., torch.zeros_like(held)
+    for i in range(0, len(rho), step):
+        part = (2.*factors[i:i+step]*elimination.log_determinants(held, rho[i:i+step])).sum(-1)
+        slope = slope+torch.autograd.grad(part.sum(), held)[0]
+        total = total+part.detach()
+    moved = values-values.detach()
+    moved = (slope.conj()*moved).real if moved.is_complex() else slope*moved
+    return constant+total+moved.sum(-1)+tail*squares
+
+
 def bloch_grid(cell, crossed, length):
     """Bloch wave vectors k = sum_j (p_j/n_j) b_j of every frame, b_j the reciprocal vectors of its cell: along a
     direction that bonds cross (frames, 3) n_j = ceil(length/d_j), d_j the spacing of its lattice planes, so that the
@@ -150,6 +376,20 @@ def bloch_grid(cell, crossed, length):
     steps, counts = torch.tensor(steps, device=cell.device), torch.tensor(counts, device=cell.device)
     return (torch.tensor(frames, device=cell.device), steps, counts,
             torch.tensor(weights, dtype=cell.dtype, device=cell.device), ((2*steps) % counts == 0).all(-1))
+
+
+def bloch_phase(values, turns, count, real):
+    """values times exp(2 pi i turns/count), exact where these phases are real, +1 or -1."""
+    if real:
+        return values*(1-2*(2*turns//count)).to(values.dtype)
+    angle = 2.*math.pi*turns.to(values.dtype)/count.to(values.dtype)
+    return values*torch.polar(torch.ones_like(angle), angle)
+
+
+def members(sizes):
+    """The group of every member of groups of these sizes, one group after the other, and its place in its group."""
+    group = torch.repeat_interleave(torch.arange(len(sizes), device=sizes.device), sizes)
+    return group, torch.arange(len(group), device=sizes.device)-(torch.cumsum(sizes, 0)-sizes)[group]
 
 
 class Hybridization(nn.Module):
@@ -219,67 +459,30 @@ class Hybridization(nn.Module):
         return torch.cat((torch.cat((ss[:, None, None], sp[:, None, None]*u[:, None, :]), -1),
                           torch.cat((ps[:, None, None]*u[:, :, None], pp), -1)), 1)
 
-    def hamiltonians(self, levels, place, sizes, block, occupied, space, edge_index, unit_shifts, grid):
-        """Matrices of the orbitals of every frame at its wave vectors, the levels (frames, orbitals) and the Bloch sums
-        of the hoppings, as pairs of the wave vectors (indices into grid) and their matrices (wave vectors, orbitals,
-        orbitals) over the orbitals of their frame: one pair for every size of frame, real at the Gamma point and the
-        zone boundary and complex elsewhere. place (atoms, orbitals) numbers the orbitals of a frame, sizes counts
-        them."""
-        sender, receiver = edge_index
-        device = block.device
-        bond, a, b = (occupied[sender][:, :, None] & occupied[receiver][:, None, :]).nonzero().unbind(-1)
-        rows, cols, values = place[sender[bond], a], place[receiver[bond], b], block[bond, a, b]
-        frames, steps, counts, _, real = grid
-        # every hopping with every wave vector of its frame
-        frame = space.batch[sender[bond]]
-        per_frame = torch.bincount(frames, minlength=len(space.counts))
-        repeats = per_frame[frame]
-        hop = torch.repeat_interleave(torch.arange(len(bond), device=device), repeats)
-        start = torch.repeat_interleave(torch.cumsum(repeats, 0)-repeats, repeats)
-        wave = (torch.cumsum(per_frame, 0)-per_frame)[frame[hop]]+torch.arange(len(hop), device=device)-start
-        # turns of the phase exp(2 pi i k.m) of a hopping to the image of its receiver in the cell m, in units of
-        # 1/prod(n)
-        total = counts.prod(-1)[wave]
-        turns = (steps[wave]*unit_shifts.round().long()[bond][hop]*(total[:, None]//counts[wave])).sum(-1) % total
-        sizes = sizes[frames]
-        groups = []
-        for kind, size in sorted({(bool(r), int(s)) for r, s in zip(real.tolist(), sizes.tolist())}, reverse=True):
-            which = torch.nonzero((real == kind) & (sizes == size)).squeeze(-1)
-            position = torch.zeros_like(sizes)
-            position[which] = torch.arange(len(which), device=device)
-            pick = (real[wave] == kind) & (sizes[wave] == size)
-            e, w, n, turn = hop[pick], wave[pick], total[pick], turns[pick]
-            if kind:
-                # the Gamma point and the zone boundary: phases +1 and -1, exact
-                value = values[e]*(1-2*(2*turn//n)).to(values.dtype)
-            else:
-                angle = 2.*math.pi*turn.to(values.dtype)/n.to(values.dtype)
-                value = values[e]*torch.polar(torch.ones_like(angle), angle)
-            matrix = value.new_zeros(len(which)*size*size).index_add(
-                0, position[w]*size*size+rows[e]*size+cols[e], value).view(len(which), size, size)
-            groups.append((which, matrix+torch.diag_embed(levels[frames[which], :size].to(matrix.dtype))))
-        return groups
+    def spectral_sums(self, energy, level, atom, block, occupied, space, edge_index, unit_shifts, grid, rounding,
+                      training, solver):
+        """energy (frames,) plus sum_k w_k sum_i near_energy(lambda_ik) of every frame, over its wave vectors k (grid) and
+        the eigenvalues of the matrices of its orbitals at them: the levels level of the orbitals of the atoms atom, and
+        the Bloch sums of the hoppings block, real at the Gamma point and the zone boundary and complex elsewhere.
 
-    def spectral_sums(self, level, atom, block, occupied, space, edge_index, unit_shifts, grid, rounding, training):
-        """sum_k w_k sum_i near_energy(lambda_ik) of every frame over its wave vectors k and the eigenvalues of its
-        matrices, as the loop over hamiltonians gives it, without a matrix of all orbitals of a frame (solver
-        'sparse'). The matrix of a frame is a block for every set of atoms that bonds join, since the hoppings are
-        those of bonds: the molecules of a liquid, a slab with what is bound to it. Every set is taken on its own. The
-        small ones are diagonalized together, those of one size at once. A set of many orbitals is summed over the
-        poles of sparse_spectrum, where the fronts of its dissection cost less than its diagonalization: a chain, a
-        sheet, a slab or a solid of many atoms. level are the levels of the orbitals, atom their atoms."""
+        With solver 'dense' a frame has one matrix of all its orbitals. With 'sparse' it has one for every set of atoms
+        that bonds join, since the hoppings are those of bonds: the molecules of a liquid, a slab with what is bound to
+        it. The matrices of one size are diagonalized at once, but a set of many orbitals is summed over poles
+        (pole_sum) where the fronts of its dissection cost less than its diagonalization: a chain, a sheet, a slab or a
+        solid of many atoms."""
         sender, receiver = edge_index
-        device, frames_count = block.device, len(space.counts)
-        graph = coo_matrix((np.ones(len(sender)), (sender.cpu().numpy(), receiver.cpu().numpy())),
-                           shape=(len(occupied),)*2)
-        count, labels = connected_components(graph, directed=False)
-        labels = torch.as_tensor(labels, dtype=torch.long, device=device)
+        device, count, labels = block.device, len(space.counts), space.batch
+        if solver == 'sparse':
+            graph = coo_matrix((np.ones(len(sender)), (sender.cpu().numpy(), receiver.cpu().numpy())),
+                               shape=(len(occupied),)*2)
+            count, labels = connected_components(graph, directed=False)
+            labels = torch.as_tensor(labels, dtype=torch.long, device=device)
         # the set of every orbital and its place among the orbitals of its set, which are ordered by their atoms
         own = labels[atom]
         sizes = torch.bincount(own, minlength=count)
         ordering = torch.argsort(own, stable=True)
         place = torch.empty_like(ordering)
-        place[ordering] = torch.arange(len(own), device=device)-(torch.cumsum(sizes, 0)-sizes)[own[ordering]]
+        place[ordering] = members(sizes)[1]
         number = (torch.cumsum(occupied.flatten(), 0)-1).view_as(occupied)
         # the entries of the matrices: the hoppings, then the levels
         bond, a, b = (occupied[sender][:, :, None] & occupied[receiver][:, None, :]).nonzero().unbind(-1)
@@ -291,35 +494,29 @@ class Hybridization(nn.Module):
         home = torch.zeros(count, dtype=torch.long, device=device).index_put((labels,), space.batch)
         # every set with every wave vector of its frame
         frames, steps, counts, weights, real = grid
-        per_frame = torch.bincount(frames, minlength=frames_count)
+        per_frame = torch.bincount(frames, minlength=len(space.counts))
         waves = per_frame[home]
         first = torch.cumsum(waves, 0)-waves
-        each = torch.repeat_interleave(torch.arange(count, device=device), waves)
-        vector = (torch.cumsum(per_frame, 0)-per_frame)[home][each]+torch.arange(len(each), device=device)-first[each]
-        # every entry with every wave vector of its set, and the turns of its phase (hamiltonians)
-        repeats = waves[group]
-        hop = torch.repeat_interleave(torch.arange(len(values), device=device), repeats)
-        matrix = first[group[hop]]+torch.arange(len(hop), device=device)-torch.repeat_interleave(
-            torch.cumsum(repeats, 0)-repeats, repeats)
+        each, nth = members(waves)
+        vector = (torch.cumsum(per_frame, 0)-per_frame)[home][each]+nth
+        # every entry with every wave vector of its set, and the turns of its phase exp(2 pi i k.m), m the cell that a
+        # hopping leads to, in units of 1/prod(n)
+        hop, nth = members(waves[group])
+        matrix = first[group[hop]]+nth
         wave = vector[matrix]
         total = counts.prod(-1)[wave]
         turns = (steps[wave]*shifts[hop]*(total[:, None]//counts[wave])).sum(-1) % total
-        energy = values.new_zeros(frames_count)
         # the sets of many orbitals whose dissection costs less than their diagonalization: summed over poles
         dissected = torch.zeros(count, dtype=torch.bool, device=device)
         tolerance = getattr(self, 'pole_tolerance', POLE_TOLERANCE)
-        for chosen in torch.nonzero(sizes >= getattr(self, 'sparse_orbitals', SPARSE_ORBITALS)).flatten().tolist():
+        large = (sizes >= getattr(self, 'sparse_orbitals', SPARSE_ORBITALS)) & (solver == 'sparse')
+        for chosen in torch.nonzero(large).flatten().tolist():
             mine = group == chosen
             atoms = torch.unique_consecutive(atom[own == chosen], return_inverse=True)[1]
             elimination = Elimination(rows[mine].cpu().numpy(), columns[mine].cpu().numpy(), atoms.cpu().numpy())
-            pick = group[hop] == chosen
-            entries, plain = values[mine], bool(real[vector[first[chosen]:first[chosen]+waves[chosen]]].all())
-            turn, n = turns[pick].view(len(entries), -1).T, total[pick].view(len(entries), -1).T
-            if plain:
-                entries = entries*(1-2*(2*turn//n)).to(entries.dtype)
-            else:
-                angle = 2.*math.pi*turn.to(entries.dtype)/n.to(entries.dtype)
-                entries = entries*torch.polar(torch.ones_like(angle), angle)
+            pick, which = group[hop] == chosen, vector[first[chosen]:first[chosen]+waves[chosen]]
+            entries, plain = values[mine], bool(real[which].all())
+            entries = bloch_phase(entries, *(x[pick].view(len(entries), -1).T for x in (turns, total)), plain)
             # every eigenvalue lies within the largest sum of a row
             bound = float(values.new_zeros(entries.shape[0], int(sizes[chosen])).index_add(
                 1, rows[mine], entries.detach().abs()).max())
@@ -332,26 +529,20 @@ class Hybridization(nn.Module):
             dissected[chosen] = True
             sums = pole_sum(elimination.to(device), entries, entries.abs().square().sum(-1), expansion, DEPTH, rounding,
                             training)
-            which = vector[first[chosen]:first[chosen]+waves[chosen]]
             energy = energy.index_add(0, frames[which], weights[which]*sums)
-        # the other sets: the matrices of one size are diagonalized at once
-        kinds, orbitals, open_sets = real[vector], sizes[each], ~dissected[each]
-        for kind, size in sorted({(bool(r), int(s)) for r, s in zip(kinds[open_sets].tolist(),
-                                                                    orbitals[open_sets].tolist())}, reverse=True):
-            which = torch.nonzero((kinds == kind) & (orbitals == size) & open_sets).squeeze(-1)
+        # the others: the matrices of one size are diagonalized at once
+        kinds, orbitals, dense = real[vector], sizes[each], ~dissected[each]
+        for kind, size in sorted({(bool(r), int(s)) for r, s in zip(kinds[dense].tolist(), orbitals[dense].tolist())},
+                                 reverse=True):
+            chosen = (kinds == kind) & (orbitals == size) & dense
+            which, pick = torch.nonzero(chosen).squeeze(-1), chosen[matrix]
             position = torch.zeros_like(each)
             position[which] = torch.arange(len(which), device=device)
-            pick = (kinds[matrix] == kind) & (orbitals[matrix] == size) & open_sets[matrix]
-            e, m, n, turn = hop[pick], matrix[pick], total[pick], turns[pick]
-            if kind:
-                value = values[e]*(1-2*(2*turn//n)).to(values.dtype)
-            else:
-                angle = 2.*math.pi*turn.to(values.dtype)/n.to(values.dtype)
-                value = values[e]*torch.polar(torch.ones_like(angle), angle)
-            dense = value.new_zeros(len(which)*size*size).index_add(
-                0, position[m]*size*size+rows[e]*size+columns[e], value).view(len(which), size, size)
+            value = bloch_phase(values[hop[pick]], turns[pick], total[pick], kind)
+            entry = (position[matrix[pick]]*size+rows[hop[pick]])*size+columns[hop[pick]]
+            states = value.new_zeros(len(which)*size*size).index_add(0, entry, value).view(len(which), size, size)
             energy = energy.index_add(0, frames[vector[which]],
-                                      weights[vector[which]]*_SpectralSum.apply(dense, rounding))
+                                      weights[vector[which]]*_SpectralSum.apply(states, rounding))
         return energy
 
     def forward(self, chemical, attrs, space, edge_index, vectors, lengths, unit_shifts, band, places, width,
@@ -360,6 +551,8 @@ class Hybridization(nn.Module):
         the Fermi level (eV), each state a Gaussian step of half width width; unit_shifts are the cells of the
         receivers of the edges; training marks a training step. solver is 'dense', one diagonalization of all orbitals
         of a frame for each wave vector, or 'sparse', the same sum from the sets of bonded atoms (spectral_sums)."""
+        if solver not in ('dense', 'sparse'):
+            raise ValueError(f'The solver of the orbital term is dense or sparse, not {solver}')
         rounding = ROUNDING if training else self.rounding
         species = space.unpack(attrs)
         occupied = self.occupied[species.argmax(-1)]
@@ -375,12 +568,7 @@ class Hybridization(nn.Module):
                          - torch.logsumexp(weight+torch.special.log_ndtr(2.**.5*places/width), -1))
         atom, orbital = occupied.nonzero().unbind(-1)
         level = space.unpack(filling[..., None]+self.level_readout(chemical))[atom, orbital.clamp(max=1)]
-        # orbitals of every frame, and the place of every orbital among those of its frame
-        frame, frames = space.batch[atom], len(space.counts)
-        sizes = torch.bincount(frame, minlength=frames)
-        place = (torch.cumsum(occupied.flatten(), 0)-1).view_as(occupied)-(torch.cumsum(sizes, 0)-sizes)[
-            space.batch][:, None]
-        levels = level.new_zeros(frames, int(sizes.max())).index_put((frame, place[atom, orbital]), level)
+        frames = len(space.counts)
         crossed = lengths.new_zeros(frames, 3).index_add(
             0, space.batch[edge_index[0]], (unit_shifts != 0).to(lengths.dtype)) > 0
         grid = bloch_grid(space.cell, crossed, self.bloch_length)
@@ -391,14 +579,7 @@ class Hybridization(nn.Module):
             0, sender, block@block.mT)
         local = _MomentSum.apply(moments, rounding)-near_energy(level.new_zeros(()), rounding)*(~occupied).sum(-1)
         energy = lengths.new_zeros(frames).index_add(0, space.batch, local, alpha=-1.)
-        if solver == 'sparse':
-            energy = energy+self.spectral_sums(level, atom, block, occupied, space, edge_index, unit_shifts, grid,
-                                               rounding, training)
-            return 2.*self.strength*energy
-        if solver != 'dense':
-            raise ValueError(f'The solver of the orbital term is dense or sparse, not {solver}')
-        for which, matrix in self.hamiltonians(levels, place, sizes, block, occupied, space, edge_index, unit_shifts,
-                                               grid):
-            energy = energy.index_add(0, grid[0][which], grid[3][which]*_SpectralSum.apply(matrix, rounding))
+        energy = self.spectral_sums(energy, level, atom, block, occupied, space, edge_index, unit_shifts, grid, rounding,
+                                    training, solver)
         # both spins
         return 2.*self.strength*energy

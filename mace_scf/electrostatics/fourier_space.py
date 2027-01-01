@@ -4,20 +4,24 @@ import numpy as np
 import torch
 from e3nn import o3
 from graph_longrange.utils import FIELD_CONSTANT
+from scipy.fft import next_fast_len
+from scipy.special import i0 as bessel_i0
 from torch.nn import functional as F
 
-from .fourier_mesh import FourierMesh
+from .applied_potential import Slabs
 
-# Gaussian tails below exp(-TAIL) are dropped from the sums of the counter charge
-TAIL = 36.
 # the Coulomb interaction of an isolated system is cut off where the overlap of two of its charges, a Gaussian sqrt(2)
 # times as wide as they are, has fallen to exp(-ISOLATED_TAIL) of its peak
 ISOLATED_TAIL = 9.
 # cosines and sines (graphs x plane waves x atoms) from which a FourierSpace with mesh 'auto' takes a mesh
 TABLE_SIZE = 2**25
-# form factors of the neutral atoms, P_Z(k)/K on a uniform grid in k (1/A)
-FORM_FACTOR_SPACING, FORM_FACTOR_MAXIMUM = .01, 40.
-FORM_FACTOR_GRID = np.arange(0., FORM_FACTOR_MAXIMUM+.5*FORM_FACTOR_SPACING, FORM_FACTOR_SPACING)
+# points of the mesh that carry an atom along each axis, and mesh points per plane wave of the model along each axis:
+# together they set the accuracy of the structure factors, about 1e-9 of their size for 10 points and 2
+MESH_WIDTH, MESH_OVERSAMPLING = 10, 2.
+# elements of the largest temporary of a transform, atoms x mesh points of an atom x channels
+MESH_CHUNK = 2**25
+# the window is a power series in t below SERIES_EDGE, where the Bessel function is not differentiable twice in floats
+SERIES_EDGE, SERIES_TERMS = 1.e-3, 12
 
 
 def normal_density(x):
@@ -127,25 +131,213 @@ def isolated_coulomb(space, positions, pbc):
     return torch.where(space.isolated[:, None], sphere, cylinder)
 
 
-class FourierSpace:
+def window_shape(width, oversampling):
+    """Shape parameter of the Kaiser-Bessel window that makes the aliasing of its transform smallest (Beatty et al.,
+    IEEE Trans. Med. Imaging 24, 799 (2005))."""
+    return math.pi*math.sqrt(max((width/oversampling)**2*(oversampling-.5)**2-.8, 1.))
+
+
+def window(t, shape):
+    """Kaiser-Bessel window I_0(shape sqrt(t))/I_0(shape) of t = 1 - (2x/width)^2 >= 0, an entire function of t: near
+    t = 0, the edge of the window, by its power series, so that its derivatives of every order are finite there."""
+    y = .25*shape**2*t.clamp_max(SERIES_EDGE)
+    series, term = torch.ones_like(t), torch.ones_like(t)
+    for k in range(1, SERIES_TERMS+1):
+        term = term*y/k**2
+        series = series+term
+    inner = torch.special.i0(shape*torch.sqrt(t.clamp_min(SERIES_EDGE)))
+    return torch.where(t < SERIES_EDGE, series, inner)/float(bessel_i0(shape))
+
+
+def window_transform(width, shape, modes, points):
+    """Fourier transform of the window on a mesh of points points at the whole modes, int psi(x) cos(2 pi m x/points)
+    dx over the width of the window, by Gauss-Legendre quadrature."""
+    nodes, weights = np.polynomial.legendre.leggauss(max(128, 8*width))
+    x = .5*width*nodes
+    psi = bessel_i0(shape*np.sqrt(np.clip(1.-nodes**2, 0., None)))/bessel_i0(shape)
+    return (.5*width*weights*psi*np.cos(2.*np.pi*np.outer(modes, x)/points)).sum(-1)
+
+
+class _Spreading(torch.autograd.Function):
+    """Mesh (channels, points) of the values (atoms, channels) of the atoms, each spread on its mesh points index
+    (atoms, points of an atom) with weights. The derivatives of the three functions are written out with each other,
+    so that the values at the mesh points of every atom, atoms x points of an atom x channels numbers, are not kept
+    for them; they close under differentiation of any order."""
+
+    @staticmethod
+    def forward(ctx, weights, values, index, points):
+        ctx.save_for_backward(weights, values, index)
+        return _spread(weights, values, index, points)
+
+    @staticmethod
+    def backward(ctx, grad):
+        weights, values, index = ctx.saved_tensors
+        by_weights = by_values = None
+        if ctx.needs_input_grad[0]:
+            by_weights = _Sampling.apply(values, grad, index)
+        if ctx.needs_input_grad[1]:
+            by_values = _Interpolation.apply(weights, grad, index)
+        return by_weights, by_values, None, None
+
+
+class _Interpolation(torch.autograd.Function):
+    """sum_s weights[n, s] mesh[c, index[n, s]] for every atom n and channel c, the transpose of a spreading."""
+
+    @staticmethod
+    def forward(ctx, weights, mesh, index):
+        ctx.save_for_backward(weights, mesh, index)
+        step = max(1, MESH_CHUNK//max(1, index.shape[1]*mesh.shape[0]))
+        return torch.cat([torch.einsum('ns,cns->nc', weights[i:i+step], mesh[:, index[i:i+step]])
+                          for i in range(0, len(index), step)])
+
+    @staticmethod
+    def backward(ctx, grad):
+        weights, mesh, index = ctx.saved_tensors
+        by_weights = by_mesh = None
+        if ctx.needs_input_grad[0]:
+            by_weights = _Sampling.apply(grad, mesh, index)
+        if ctx.needs_input_grad[1]:
+            by_mesh = _Spreading.apply(weights, grad, index, mesh.shape[1])
+        return by_weights, by_mesh, None
+
+
+class _Sampling(torch.autograd.Function):
+    """sum_c values[n, c] mesh[c, index[n, s]] for every atom n and mesh point s of it, the derivative of a spreading
+    and of an interpolation by their weights."""
+
+    @staticmethod
+    def forward(ctx, values, mesh, index):
+        ctx.save_for_backward(values, mesh, index)
+        step = max(1, MESH_CHUNK//max(1, index.shape[1]*mesh.shape[0]))
+        return torch.cat([torch.einsum('nc,cns->ns', values[i:i+step], mesh[:, index[i:i+step]])
+                          for i in range(0, len(index), step)])
+
+    @staticmethod
+    def backward(ctx, grad):
+        values, mesh, index = ctx.saved_tensors
+        by_values = by_mesh = None
+        if ctx.needs_input_grad[0]:
+            by_values = _Interpolation.apply(grad, mesh, index)
+        if ctx.needs_input_grad[1]:
+            by_mesh = _Spreading.apply(grad, values, index, mesh.shape[1])
+        return by_values, by_mesh, None
+
+
+def _spread(weights, values, index, points):
+    step = max(1, MESH_CHUNK//max(1, index.shape[1]*values.shape[1]))
+    mesh = values.new_zeros(values.shape[1], points)
+    for i in range(0, len(index), step):
+        part = (values[i:i+step].T[:, :, None]*weights[None, i:i+step]).flatten(1)
+        mesh.index_add_(1, index[i:i+step].reshape(-1), part)
+    return mesh
+
+
+class FourierMesh:
+    """Structure factors of the atoms of every graph on a mesh, in place of the cosines and sines of every atom at every
+    plane wave: a nonuniform fast Fourier transform (Dutt and Rokhlin, SIAM J. Sci. Comput. 14, 1368 (1993)).
+
+    The values of the atoms are spread on the points of a mesh in the cell with a Kaiser-Bessel window, the mesh is
+    transformed, and the plane waves of the model are divided by the transform of the window; the transpose takes plane
+    waves to the atoms. The sums over the plane waves inside the cutoff are those of FourierSpace to about 1e-9 of their
+    size (MESH_WIDTH, MESH_OVERSAMPLING), and their cost grows with the atoms and with the volume of the cell, not with
+    their product. The window is a smooth function of the positions, so forces and their derivatives follow by
+    automatic differentiation.
+    """
+
+    def __init__(self, space, positions, width=None, oversampling=None):
+        self.width = int(MESH_WIDTH if width is None else width)
+        if self.width < 2 or self.width % 2:
+            raise ValueError('The window of the mesh needs an even number of points')
+        oversampling = float(MESH_OVERSAMPLING if oversampling is None else oversampling)
+        self.counts, self.size = space.counts, space.size
+        self.selected_mask = space.selected_mask
+        w, shape = self.width, window_shape(self.width, oversampling)
+        device, dtype = positions.device, positions.dtype
+        fractional = torch.einsum('gnc,gcd->gnd', space.pack(positions), torch.linalg.inv(space.cell))
+        offsets = torch.arange(1-w//2, w-w//2+1, device=device)
+        modes = space.modes.round().long()
+        self.points, self.weights, self.index, self.places = [], [], [], []
+        for graph, count in enumerate(self.counts):
+            m = modes[space.selected_indices[graph]]*self.selected_mask[graph][:, None]
+            # mesh points along each axis: a size with a fast transform, at least oversampling for every plane wave of
+            # the graph
+            limits = m.abs().amax(0).tolist() if len(m) else [0, 0, 0]
+            points = tuple(next_fast_len(max(int(math.ceil(oversampling*(2*limit+1))), 2), real=True)
+                           for limit in limits)
+            n1, n2, n3 = points
+            half = n3//2+1
+            u = fractional[graph, :count]*fractional.new_tensor(points)
+            first = torch.floor(u.detach()).long()
+            # mesh points (atoms, 3, w) of every atom along every axis, and the window at them
+            point = first[..., None]+offsets
+            t = 1.-(2.*(u[..., None]-point)/w).square()
+            psi = window(t.clamp_min(0.), shape)
+            point = point % point.new_tensor(points)[:, None]
+            index = ((point[:, 0, :, None, None]*n2+point[:, 1, None, :, None])*n3+point[:, 2, None, None, :])
+            weights = psi[:, 0, :, None, None]*psi[:, 1, None, :, None]*psi[:, 2, None, None, :]
+            # the plane waves of the graph in the transform of the real mesh, which holds the half n3 >= 0 of them:
+            # the place of each wave, whether it is the conjugate of the value there, and the place of its opposite
+            down = m[:, 2] < 0
+            flipped = torch.where(down[:, None], -m, m)
+            place = ((flipped[:, 0] % n1)*n2+flipped[:, 1] % n2)*half+flipped[:, 2]
+            opposite = ((-m[:, 0] % n1)*n2+-m[:, 1] % n2)*half+(-m[:, 2]).clamp(min=0)
+            scale = torch.ones_like(self.selected_mask[graph], dtype=dtype)
+            for axis in range(3):
+                transform = window_transform(w, shape, np.arange(-limits[axis], limits[axis]+1), points[axis])
+                scale = scale/torch.as_tensor(transform, dtype=dtype, device=device)[m[:, axis]+limits[axis]]
+            self.points.append(points)
+            self.weights.append(weights.flatten(1))
+            self.index.append(index.flatten(1))
+            self.places.append((place, opposite, down, m[:, 2] == 0, scale*self.selected_mask[graph]))
+
+    def to_modes(self, values, detach=False):
+        """sum_i v_i cos(k.r_i) and sum_i v_i sin(k.r_i) at the selected plane waves of every graph, for the values
+        (graphs, atoms, channels) of the atoms."""
+        rows = []
+        for graph, count in enumerate(self.counts):
+            n1, n2, n3 = self.points[graph]
+            weights = self.weights[graph].detach() if detach else self.weights[graph]
+            mesh = _Spreading.apply(weights, values[graph, :count], self.index[graph], n1*n2*n3)
+            place, _, down, _, scale = self.places[graph]
+            modes = torch.fft.rfftn(mesh.view(-1, n1, n2, n3), dim=(1, 2, 3)).flatten(1)[:, place]
+            # sum_i v_i exp(-ik.r_i) = cosine - i sine; the waves with n3 < 0 are the conjugates of their opposites
+            rows.append(((modes.real*scale).T, (torch.where(down, modes.imag, -modes.imag)*scale).T))
+        return torch.stack([row[0] for row in rows]), torch.stack([row[1] for row in rows])
+
+    def to_atoms(self, cosine, sine, detach=False):
+        """sum_k cos(k.r_i) a_k + sin(k.r_i) b_k at every atom, for the values a = cosine and b = sine (graphs,
+        waves, channels) of the selected plane waves."""
+        rows = []
+        for graph, count in enumerate(self.counts):
+            n1, n2, n3 = self.points[graph]
+            half = n3//2+1
+            place, opposite, down, level, scale = self.places[graph]
+            # Re sum_k c_k exp(ik.r), c = a - ib: the real mesh of the half spectrum (c_k + conj(c_-k))/2
+            c = .5*torch.complex(cosine[graph], -sine[graph]).T*scale
+            up = ~down
+            spectrum = c.new_zeros(c.shape[0], n1*n2*half)
+            spectrum = spectrum.index_add(1, place[up], c[:, up])
+            lower = down | level
+            spectrum = spectrum.index_add(1, opposite[lower], c[:, lower].conj())
+            mesh = torch.fft.irfftn(spectrum.view(-1, n1, n2, half), s=(n1, n2, n3), dim=(1, 2, 3)).flatten(1)
+            mesh = mesh*(n1*n2*n3)
+            weights = self.weights[graph].detach() if detach else self.weights[graph]
+            values = _Interpolation.apply(weights, mesh, self.index[graph])
+            rows.append(torch.nn.functional.pad(values, (0, 0, 0, self.size-count)))
+        return torch.stack(rows)
+
+
+class FourierSpace(Slabs):
     """Fourier space of a batch of bulk cells, slabs, wires, molecules and clusters: its kernels, counter charge sheet
     and boundary terms, with the atoms packed as (graphs, atoms)."""
 
     def __init__(self, model, data, positions, mesh=False):
-        self.cell = data['cell'].reshape(-1, 3, 3)
-        self.volume = torch.linalg.det(self.cell).abs()
-        pbc = data['pbc'].reshape(-1, 3).bool()
-        self.slab = pbc.sum(-1) == 2
+        super().__init__(model, data, positions)
+        pbc, rows = data['pbc'].reshape(-1, 3).bool(), torch.arange(len(self.cell), device=positions.device)
         # no periodic direction (molecules and clusters) and one (wires): the Coulomb interaction cut off in the cell,
         # with the potential of the vacuum as the zero of the potential (absolute)
         self.isolated, self.wire = pbc.sum(-1) == 0, pbc.sum(-1) == 1
         self.absolute = self.isolated | self.wire
-        self.axes = (~pbc).long().argmax(-1)
-        rows = torch.arange(len(self.cell), device=positions.device)
-        normal = torch.linalg.cross(self.cell[rows, (self.axes+1) % 3], self.cell[rows, (self.axes+2) % 3])
-        normal = normal*torch.sign((self.cell[rows, self.axes]*normal).sum(-1, keepdim=True))
-        self.normal = normal/torch.linalg.vector_norm(normal, dim=-1, keepdim=True)
-        self.length = (self.cell[rows, self.axes]*self.normal).sum(-1)
         self.wave, self.k2, self.mask, self.shape, self.modes = reciprocal_grid(self.cell, model.kspace_cutoff)
         self.ngrid = math.prod(self.shape)
         self.batch, ptr = data['batch'], data['ptr']
@@ -169,25 +361,18 @@ class FourierSpace:
                 raise ValueError('A charged wire has no finite energy: a wire must be neutral')
             self.coulomb = torch.where(active & self.absolute[:, None],
                                        isolated_coulomb(self, positions, pbc), self.coulomb)
-        self.slab_factor = FIELD_CONSTANT/self.volume*self.slab
-        self.external = data['external_field'].reshape(-1, 3)
-        self.field = (self.external*self.normal).sum(-1)
-        if bool(((self.external-self.field[:, None]*self.normal).abs().amax(-1) > 1.e-10).any()
-                or ((self.field != 0) & ~self.slab).any()):
-            raise ValueError('An applied field must be normal to a slab')
-        # the dipole correction plane; the slab is centred half a cell from it
-        self.branch = data['dipole_correction_fraction'].reshape(-1).remainder(1.)
-        self.branch_center = (self.branch+.5).remainder(1.)*self.slab
-        self.origin = self.branch_center[:, None]*self.cell[rows, self.axes]*self.slab[:, None]
         self.planar = (self.modes[None]*pbc[:, None]).abs().sum(-1) == 0
         self.axial = self.planar & active & self.slab[:, None]
         self.order = self.modes[None].expand(len(self.counts), -1, -1).gather(
             -1, self.axes[:, None, None].expand(-1, len(self.modes), 1)).squeeze(-1)
         self.attrs = self.pack(data['node_attrs'])
-        # vacuum level of the neutral atoms in the zero-mean potential of periodic DFT; an isolated system has the
-        # potential of the vacuum as its zero
-        self.vacuum_reference = self.attrs.sum(1)@model.vacuum_reference_integrals/self.volume*(pbc.sum(-1) >= 2)
-        self.counter_charge_sheet(model, data, positions)
+        # the sheet of counter charge in the modes of the cell, and its energy with the boundary terms of the slab
+        phase = -torch.einsum('gkc,gc->gk', self.wave, self.counter_center)
+        profile = torch.exp(-.5*self.k2*self.counter_width[:, None].square())*self.planar
+        self.counter_density = ((self.counter_charge*self.counter_present/self.volume)[:, None]*profile
+                                * torch.complex(phase.cos(), phase.sin())*self.mask)
+        self.counter_energy = (self.sheet_energy+.5*self.slab_factor*self.counter_moment.square()
+                               - self.field*self.counter_moment)
 
         # the nonzero modes inside the cutoff, a half space of them first
         n1, n2, n3 = self.modes.unbind(-1)
@@ -268,57 +453,6 @@ class FourierSpace:
         width = self.width if width is None else width
         amplitude = amplitude*torch.exp(-.5*width**2*self.k2)*self.axial
         return torch.complex(-amplitude*phase.sin(), amplitude*phase.cos())
-
-    def counter_charge_sheet(self, model, data, positions):
-        """Gaussian sheet of charge Q_cc parallel to the slab, with its self, slab and neutral atom energies."""
-        n, zero = len(self.volume), self.volume.new_zeros(len(self.volume))
-        self.counter_charge = data['counter_charge'].reshape(-1).to(zero)
-        width = data['counter_charge_width'].reshape(-1).to(zero)
-        present = (width > 0) & self.slab
-        if bool(((self.counter_charge != 0) & ~present).any()):
-            raise ValueError('A counter charge needs a slab and a counter_charge_width')
-        width = torch.where(present, width, 1.)
-        rows = torch.arange(n, device=zero.device)
-        self.counter_center = data['counter_charge_fraction'].reshape(-1)[:, None]*self.cell[rows, self.axes]
-        phase = -torch.einsum('gkc,gc->gk', self.wave, self.counter_center)
-        profile = torch.exp(-.5*self.k2*width[:, None].square())*self.planar
-        self.counter_density = ((self.counter_charge*present/self.volume)[:, None]*profile
-                                * torch.complex(phase.cos(), phase.sin())*self.mask)
-        c = ((self.counter_center*self.normal).sum(-1)/self.length-self.branch_center+.5).remainder(1.)-.5
-        shift = (c[:, None]+torch.arange(-2., 3., device=zero.device))*self.length[:, None]
-        a = (-.5*self.length[:, None]-shift)/width[:, None]
-        b = (.5*self.length[:, None]-shift)/width[:, None]
-        unit = (.5*shift*(torch.erf(b/math.sqrt(2))-torch.erf(a/math.sqrt(2)))
-                + width[:, None]/math.sqrt(2*math.pi)*(torch.exp(-.5*a.square())-torch.exp(-.5*b.square()))).sum(-1)
-        self.counter_moment = self.counter_charge*unit*present
-        self.counter_width = width
-        species, energy = data['node_attrs'].argmax(-1), zero.clone()
-        table = model.neutral_atom_form_factors
-        # in constant potential MD the sheet stands for ions and acts through electrostatics only
-        overlap = model.counter_charge_overlap
-        for i in torch.nonzero(present).flatten().tolist():
-            sigma = float(width[i])
-            atoms = data['batch'] == i
-            rows = table[species[atoms].unique()]
-            covered = FORM_FACTOR_SPACING*(rows.shape[-1]-1-(rows != 0).flip(-1).int().argmax(-1))
-            if overlap and (bool((rows[:, 0] == 0).any()) or bool((covered < math.sqrt(2*TAIL)/sigma).any())):
-                raise ValueError('A counter charge needs the neutral atoms of every element: train on frames '
-                                 'with fourier_proto_potential')
-            m = torch.arange(1, int(math.sqrt(2*TAIL)/sigma*float(self.length[i])/(2*math.pi))+2,
-                             device=zero.device).to(zero)
-            waves = (2*math.pi*m/self.length[i])[:, None]*self.normal[i]
-            k2 = waves.square().sum(-1)
-            # the self energy and the overlap -Q_cc <phi_neutral>, over the +k half of the modes
-            energy[i] = FIELD_CONSTANT*self.counter_charge[i].square()/self.volume[i]*(torch.exp(-sigma**2*k2)/k2).sum()
-            if not overlap:
-                continue
-            coordinate = (k2.sqrt()/FORM_FACTOR_SPACING).clamp_max(table.shape[-1]-1.001)
-            left = coordinate.long()
-            form = (table[:, left]*(left+1-coordinate)+table[:, left+1]*(coordinate-left))[species[atoms]]
-            cosine = torch.cos((positions[atoms]-self.counter_center[i])@waves.T)
-            energy[i] = energy[i]-2*FIELD_CONSTANT*self.counter_charge[i]/self.volume[i]*(
-                torch.exp(-.5*sigma**2*k2)*(form*cosine).sum(0)).sum()
-        self.counter_energy = energy+.5*self.slab_factor*self.counter_moment.square()-self.field*self.counter_moment
 
     def vacuum_level(self, state, num_sources, wide=None):
         """Vacuum potential of the charges above the slab, without the applied field: -(K/2V) times the second

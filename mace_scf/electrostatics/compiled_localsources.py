@@ -651,6 +651,13 @@ class CompiledLocalSourceEvaluator:
                 "Compiled local-source evaluation is currently implemented "
                 "only for LocalSplitCharges and LocalCharges."
             )
+        if hasattr(model, "applied_potential") or hasattr(
+            getattr(model, "formal_charges", None), "shares"
+        ):
+            raise NotImplementedError(
+                "Compiled local-source evaluation has no applied_potential and needs the "
+                "formal charge of every element."
+            )
         if pbc_handling not in ("pbc", "slab"):
             raise ValueError(
                 "Compiled local-source evaluation supports only "

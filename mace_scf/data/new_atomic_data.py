@@ -90,39 +90,26 @@ DOS_STEP = 0.05
 # Bohr magnetons: a run whose atoms have no larger moment is nonmagnetic.
 NONMAGNETIC = 0.01
 
-VOLT_KEYS = (
-    "vacuum_potential",
-    "vacuum_potential_weight",
-    "band_gap",
-    "band_gap_weight",
-    "dos",
-    "dos_shape",
-    "dos_energy",
-    "dos_weight",
-    "fourier_density",
-    "fourier_density_shape",
-    "fourier_density_weight",
-    "fourier_potential",
-    "fourier_potential_shape",
-    "fourier_potential_weight",
-    "fourier_magnetization_density",
-    "fourier_magnetization_density_shape",
-    "fourier_magnetization_density_weight",
-    "dipole_correction_fraction",
-    "counter_charge",
-    "counter_charge_width",
-    "counter_charge_fraction",
-    "excited_electrons",
-    "quasi_fermi_level_splitting",
-    "quasi_fermi_level_splitting_weight",
-    "electronic_temperature",
-    "excited_state",
-    "total_magnetic_moment",
-    "initial_magmoms",
-    "magnetic_forces",
-    "magnetic_forces_weight",
-    "hubbard_u",
-)
+# What PotentialResponse reads of a frame beside the data of MACE-SCF: its numbers, with their values where the data give
+# none,
+VOLT_NUMBERS = {
+    "vacuum_potential": 0.0,
+    "band_gap": 0.0,  # the band gap of DFT (eV), zero in a metal
+    # dE/dX of DFT (eV) of an excited frame: the quasi-Fermi level of its conduction bands above that of its valence bands
+    "quasi_fermi_level_splitting": 0.0,
+    "dipole_correction_fraction": 0.5,
+    "counter_charge": 0.0,
+    "counter_charge_width": 0.0,
+    "counter_charge_fraction": 0.0,
+    "excited_electrons": 0.0,  # electrons promoted to the states the ground state leaves empty
+    "excited_state": 1.0,  # the n of the n-th excited state, of a frame with excited_electrons
+    "electronic_temperature": 0.0,  # K, of the Fermi-Dirac filling of the states: a setting, not a label
+    "total_magnetic_moment": float("nan"),  # Bohr magnetons, held fixed: a setting, not a label; NaN: free
+}
+# its fields, FFT grids,
+VOLT_FIELDS = ("fourier_density", "fourier_potential", "fourier_magnetization_density")
+# and the labels with a weight in the loss
+VOLT_LABELS = ("vacuum_potential", "band_gap", "quasi_fermi_level_splitting", "dos", "magnetic_forces", *VOLT_FIELDS)
 
 
 class ExtAtomicData(AtomicData):
@@ -137,38 +124,7 @@ class ExtAtomicData(AtomicData):
     fermi_level_weight: torch.Tensor
     enegs: torch.Tensor
     hardness: torch.Tensor
-    vacuum_potential: torch.Tensor
-    vacuum_potential_weight: torch.Tensor
-    band_gap: torch.Tensor  # the band gap of DFT (eV), zero in a metal
-    band_gap_weight: torch.Tensor
-    dos: torch.Tensor
-    dos_shape: torch.Tensor
-    dos_energy: torch.Tensor
-    dos_weight: torch.Tensor
-    fourier_density: torch.Tensor
-    fourier_density_shape: torch.Tensor
-    fourier_density_weight: torch.Tensor
-    fourier_potential: torch.Tensor
-    fourier_potential_shape: torch.Tensor
-    fourier_potential_weight: torch.Tensor
-    fourier_magnetization_density: torch.Tensor
-    fourier_magnetization_density_shape: torch.Tensor
-    fourier_magnetization_density_weight: torch.Tensor
-    dipole_correction_fraction: torch.Tensor
-    counter_charge: torch.Tensor
-    counter_charge_width: torch.Tensor
-    counter_charge_fraction: torch.Tensor
-    excited_electrons: torch.Tensor  # electrons promoted to the states the ground state leaves empty
-    # dE/dX of DFT (eV) of an excited frame: the quasi-Fermi level of its conduction bands above that of its valence bands
-    quasi_fermi_level_splitting: torch.Tensor
-    quasi_fermi_level_splitting_weight: torch.Tensor
-    electronic_temperature: torch.Tensor  # K, of the Fermi-Dirac filling of the states: a setting, not a label
-    excited_state: torch.Tensor  # the n of the n-th excited state, of a frame with excited_electrons
-    total_magnetic_moment: torch.Tensor  # Bohr magnetons, held fixed: a setting, not a label; NaN: free
-    initial_magmoms: torch.Tensor  # moments (Bohr magnetons) of the atoms that the state of the frame starts from
-    magnetic_forces: torch.Tensor  # -dE/dm (eV per Bohr magneton) of DFT, zero where the data give none
-    magnetic_forces_weight: torch.Tensor
-    hubbard_u: torch.Tensor  # U - J (eV) of every atom, 0 without +U, NaN: by its neighbours; a setting, not a label
+    volt: dict  # what PotentialResponse reads beside these: VOLT_NUMBERS, VOLT_FIELDS, the weights of VOLT_LABELS, ...
 
     def __init__(
         self,
@@ -196,7 +152,7 @@ class ExtAtomicData(AtomicData):
         cluster_loss_weight = kwargs.pop("cluster_loss_weight", None)
         enegs = kwargs.pop("enegs", None)
         hardness = kwargs.pop("hardness", None)
-        volt = {key: kwargs.pop(key, None) for key in VOLT_KEYS}
+        volt = kwargs.pop("volt", {})
         super().__init__(**kwargs)
         assert (
             density_coefficients_weight is None
@@ -428,12 +384,8 @@ class ExtAtomicData(AtomicData):
                 raise ValueError(f"{name} has the shape {value.shape}, not {(num_atoms, *shape)}")
             return torch.tensor(value, dtype=torch.get_default_dtype())
 
-        dos, dos_shape, dos_energy = projected("dos")
-        fourier_density, fourier_density_shape = fourier("fourier_density")
-        fourier_potential, fourier_potential_shape = fourier("fourier_potential")
-        # the magnetization density of spin-polarized DFT, spin-up minus spin-down electrons
-        fourier_magnetization_density, fourier_magnetization_density_shape = fourier("fourier_magnetization_density")
-        # the magnetic state of a training frame is that of its magnetization density, whichever DFT has found
+        # the magnetic state of a training frame is that of its magnetization density, whichever DFT has found: that of
+        # spin-polarized DFT, spin-up minus spin-down electrons
         density = config.properties.get("fourier_magnetization_density")
         if density is not None:
             moments = atomic_moments(np.asarray(density, dtype=float), np.asarray(config.cell, dtype=float),
@@ -442,40 +394,18 @@ class ExtAtomicData(AtomicData):
             config.properties["initial_magmoms"] = moments * (np.abs(moments).max() > NONMAGNETIC)
         # collinear moments are numbers, others vectors
         components = (3,) if np.ndim(config.properties.get("initial_magmoms")) == 2 else ()
-        volt = dict(
-            # field-free: the vacuum potential of the charges, without the applied sawtooth
-            vacuum_potential=label("vacuum_potential", 0.0) - applied_sawtooth(config.cell, config.pbc, external_field),
-            vacuum_potential_weight=weight("vacuum_potential"),
-            band_gap=label("band_gap", 0.0),
-            band_gap_weight=weight("band_gap"),
-            dos=dos,
-            dos_shape=dos_shape,
-            dos_energy=dos_energy,
-            dos_weight=weight("dos"),
-            fourier_density=fourier_density,
-            fourier_density_shape=fourier_density_shape,
-            fourier_density_weight=weight("fourier_density"),
-            fourier_potential=fourier_potential,
-            fourier_potential_shape=fourier_potential_shape,
-            fourier_potential_weight=weight("fourier_potential"),
-            fourier_magnetization_density=fourier_magnetization_density,
-            fourier_magnetization_density_shape=fourier_magnetization_density_shape,
-            fourier_magnetization_density_weight=weight("fourier_magnetization_density"),
-            dipole_correction_fraction=label("dipole_correction_fraction", 0.5),
-            counter_charge=label("counter_charge", 0.0),
-            counter_charge_width=label("counter_charge_width", 0.0),
-            counter_charge_fraction=label("counter_charge_fraction", 0.0),
-            excited_electrons=label("excited_electrons", 0.0),
-            quasi_fermi_level_splitting=label("quasi_fermi_level_splitting", 0.0),
-            quasi_fermi_level_splitting_weight=weight("quasi_fermi_level_splitting"),
-            electronic_temperature=label("electronic_temperature", 0.0),
-            excited_state=label("excited_state", 1.0),
-            total_magnetic_moment=label("total_magnetic_moment", float("nan")),
-            initial_magmoms=atomic("initial_magmoms", *components),
-            magnetic_forces=atomic("magnetic_forces", *components),
-            magnetic_forces_weight=weight("magnetic_forces"),
-            hubbard_u=atomic("hubbard_u"),
-        )
+        volt = {name: label(name, default) for name, default in VOLT_NUMBERS.items()}
+        volt.update({name + "_weight": weight(name) for name in VOLT_LABELS})
+        for name in VOLT_FIELDS:
+            volt[name], volt[name + "_shape"] = fourier(name)
+        volt["dos"], volt["dos_shape"], volt["dos_energy"] = projected("dos")
+        # Bohr magnetons, that the state of the frame starts from, and -dE/dm of DFT, zero where the data give none
+        volt["initial_magmoms"] = atomic("initial_magmoms", *components)
+        volt["magnetic_forces"] = atomic("magnetic_forces", *components)
+        # U - J (eV) of every atom, 0 without +U, NaN: by its neighbours; a setting, not a label
+        volt["hubbard_u"] = atomic("hubbard_u")
+        # field-free: the vacuum potential of the charges, without the applied sawtooth
+        volt["vacuum_potential"] -= applied_sawtooth(config.cell, config.pbc, external_field)
         # an excited state of a total moment M is one of M/2 excited electrons, T1 and T2 of one
         moment = torch.nan_to_num(volt["total_magnetic_moment"]).abs()
         if config.properties.get("excited_state") is not None and float(volt["excited_electrons"]) == 0.0:
@@ -484,7 +414,7 @@ class ExtAtomicData(AtomicData):
             raise ValueError("excited_state = 2, 3, ... is a state of excited_electrons = 1: S2, S3, ..., or T2, T3, "
                              "... with total_magnetic_moment = 2")
         return cls(
-            **volt,
+            volt=volt,
             edge_index=atomic_data.edge_index,
             positions=atomic_data.positions,
             shifts=atomic_data.shifts,

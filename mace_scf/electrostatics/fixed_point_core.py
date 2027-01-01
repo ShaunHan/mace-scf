@@ -495,6 +495,20 @@ class FixedPointCore(torch.nn.Module):
         external_field_features = self.external_field_contribution(
             data["batch"], positions, efield_potential
         )
+        if hasattr(self, "applied_potential"):
+            # every field feature sees the applied potential over its own Gaussian
+            potential, _ = self.applied_potential(data)
+            widths = torch.cat(
+                [
+                    torch.arange(1, mul + 1).repeat_interleave(ir.dim)
+                    for mul, ir in self.potential_irreps
+                ]
+            ).to(positions.device)
+            external_field_features = torch.einsum(
+                "pf,npf->np",
+                self.external_field_contribution_internal.matrix,
+                potential[:, widths][..., [0, 3, 1, 2]],
+            )
 
         return LocalState(
             node_feats=node_feats,
@@ -611,9 +625,13 @@ class FixedPointCore(torch.nn.Module):
             volume=data["volume"],
             pbc=data["pbc"].view(-1, 3),
         )
-        total_energy = total_energy + electro_energy + torch.sum(
-            data["external_field"] * total_dipole, dim=-1
-        )
+        if hasattr(self, "applied_potential"):
+            field_energy = self.applied_potential.energy(
+                {**data, "positions": positions}, density
+            )
+        else:
+            field_energy = torch.sum(data["external_field"] * total_dipole, dim=-1)
+        total_energy = total_energy + electro_energy + field_energy
 
         # Electrostatic potentials
         if self.return_electrostatic_potentials:

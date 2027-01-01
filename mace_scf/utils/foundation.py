@@ -336,8 +336,16 @@ def accelerate_backbone(model, device):
     logging.info('CuEquivariance backbone: ir_mul layout, fused CUDA convolution')
 
 
+def accelerate_between_e3nn(model, device):
+    """CuEq interactions and products in a model whose other layers take and give e3nn features."""
+    model.layout = 'e3nn'
+    accelerate_backbone(model, device)
+    model.interactions = torch.nn.ModuleList(ReplayInteraction(x) for x in model.interactions)
+    model.products = torch.nn.ModuleList(ReplayProduct(x) for x in model.products)
+
+
 class ReplayInteraction(torch.nn.Module):
-    """A shared CuEq interaction fed with the e3nn features of the replay head."""
+    """A CuEq interaction fed with e3nn features, those of the replay head or of accelerate_between_e3nn."""
 
     def __init__(self, block):
         super().__init__()
@@ -352,7 +360,7 @@ class ReplayInteraction(torch.nn.Module):
 
 
 class ReplayProduct(torch.nn.Module):
-    """A shared CuEq product returning e3nn features to the replay head."""
+    """A CuEq product that returns e3nn features."""
 
     def __init__(self, block):
         super().__init__()

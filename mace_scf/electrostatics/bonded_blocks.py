@@ -15,7 +15,7 @@ class PerAtomFormalChargesBlock(torch.nn.Module):
     def __init__(self):
         super().__init__()
 
-    def forward(self, node_attr: torch.Tensor, node_charges: torch.Tensor):
+    def forward(self, node_attr: torch.Tensor, node_charges: torch.Tensor, data=None):
         return node_charges
 
 
@@ -29,15 +29,28 @@ class PerSpeciesFormalChargesBlock(torch.nn.Module):
     ):
         super().__init__()
         assert len(formal_charges.shape) == 1
+        formal_charges = torch.tensor(formal_charges, dtype=torch.get_default_dtype())
         self.register_buffer(
-            "formal_charges",
-            torch.tensor(formal_charges, dtype=torch.get_default_dtype()),
+            "formal_charges", torch.nan_to_num(formal_charges)
         )  # [n_elements, ]
+        # the atoms of the elements without a formal charge (nan) share what the
+        # others leave of the total charge of their graph, as in PotentialResponse
+        if bool(formal_charges.isnan().any()):
+            self.register_buffer("shares", formal_charges.isnan().to(formal_charges))
 
     def forward(
-        self, node_attr: torch.Tensor, node_charges: torch.Tensor
+        self, node_attr: torch.Tensor, node_charges: torch.Tensor, data=None
     ) -> torch.Tensor:  # [..., ]
-        return torch.matmul(node_attr, self.formal_charges)
+        charges = torch.matmul(node_attr, self.formal_charges)
+        if hasattr(self, "shares"):
+            shares = torch.matmul(node_attr, self.shares)
+            total, atoms = (
+                scatter_sum(x, data["batch"], dim=-1, dim_size=len(data["total_charge"]))
+                for x in (charges, shares)
+            )
+            rest = (data["total_charge"] - total) / atoms.clamp(min=1.0)
+            charges = charges + shares * rest[data["batch"]]
+        return charges
 
     def __repr__(self):
         formatted_energies = ", ".join([f"{x:.4f}" for x in self.formal_charges])

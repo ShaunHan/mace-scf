@@ -31,97 +31,64 @@ from .utils import compute_total_charge_dipole
 
 
 class AutogradHardness(torch.nn.Module):
+    """Charges of least energy of every graph at its total charge.
+
+    The energy is quadratic in the charges, so they solve linear equations. These are solved without gradients; a last
+    Newton step from the solution, which moves nothing, gives the charges the derivatives of the solution."""
+
     def __init__(self, coulomb_energy, kspace_cutoff):
         super().__init__()
         self.coulomb_energy = coulomb_energy
         self.kspace_cutoff = kspace_cutoff
 
     def forward(self, enegs, hardness, data):
-        qeq_device = data["positions"].device
         all_charges = []
-        positions = data["positions"]
-        data_batch = data["batch"]
-        unique_batch_indices = torch.unique(data_batch)
-        for id_batch_index, batch_index in enumerate(unique_batch_indices):
-            mol_cell = data["cell"][id_batch_index * 3 : id_batch_index * 3 + 3]
-            mol_pbc = data["pbc"][id_batch_index * 3 : id_batch_index * 3 + 3]
-            molecule_indices = torch.where(data_batch == batch_index)
-            mol_pos = positions[molecule_indices]
-            mol_enegs = enegs[molecule_indices]
-            mol_hardness = hardness[molecule_indices]
-            qeq_dtype = mol_enegs.dtype
-            num_atoms = mol_pos.shape[0]
-            mol_charges = torch.ones_like(
-                mol_enegs, requires_grad=True, device=qeq_device
+        cells, pbc = data["cell"].view(-1, 3, 3), data["pbc"].view(-1, 3)
+        rcells = 2 * pi * torch.linalg.inv_ex(cells.mT)[0]
+        for i in torch.unique(data["batch"]):
+            atoms = torch.where(data["batch"] == i)[0]
+            positions, cell = data["positions"][atoms], cells[i : i + 1]
+            k_vectors, k_norm2, k_vector_batch, k0_mask = compute_k_vectors_flat(
+                self.kspace_cutoff, cell, rcells[i : i + 1]
             )
-            rcell = 2 * pi * torch.linalg.inv_ex(mol_cell.mT)[0]
-            volume = torch.linalg.det(mol_cell.view(-1, 3, 3)).abs()
-            k_vectors, k_vectors_norms_squared, k_vectors_batch, k0_mask = (
-                compute_k_vectors_flat(
-                    self.kspace_cutoff,
-                    mol_cell.view(-1, 3, 3),
-                    rcell.view(-1, 3, 3),
+
+            def coulomb_potential(charges, positions):
+                energy = self.coulomb_energy(
+                    k_vectors=k_vectors,
+                    k_norm2=k_norm2,
+                    k_vector_batch=k_vector_batch,
+                    k0_mask=k0_mask,
+                    source_feats=charges.unsqueeze(-1),
+                    node_positions=positions,
+                    batch=torch.zeros_like(atoms),
+                    volume=torch.linalg.det(cell).abs(),
+                    pbc=pbc[i : i + 1],
                 )
-            )
-            single_graph_batch = torch.zeros(
-                num_atoms, device=mol_pos.device, dtype=torch.int64
-            )
-            electro_energy = self.coulomb_energy(
-                k_vectors=k_vectors,
-                k_norm2=k_vectors_norms_squared,
-                k_vector_batch=k_vectors_batch,
-                k0_mask=k0_mask,
-                source_feats=mol_charges.unsqueeze(-1),
-                node_positions=mol_pos,
-                batch=single_graph_batch,
-                volume=volume,
-                pbc=mol_pbc.view(-1, 3),
-            )
-            f_by_q = torch.autograd.grad(
-                electro_energy, inputs=mol_charges, create_graph=True
-            )[0]
+                return torch.autograd.grad(energy.sum(), charges, create_graph=True)[0]
 
-            def differentiate_fn(x):
-                return torch.autograd.grad(
-                    f_by_q, mol_charges, x, create_graph=True, retain_graph=True
-                )
-
-            In = torch.eye(len(mol_charges), device=qeq_device, dtype=qeq_dtype)
-            jacobian = torch.vmap(differentiate_fn, randomness="same", chunk_size=16)(
-                In
-            )[0]
-
-            A = jacobian + torch.diag(mol_hardness)
-            A = torch.cat(
-                (
-                    A,
-                    torch.ones((num_atoms, 1), device=qeq_device, dtype=qeq_dtype),
-                ),
-                dim=1,
+            eye = torch.eye(len(atoms), dtype=enegs.dtype, device=enegs.device)
+            charges = torch.ones_like(eye[0], requires_grad=True)
+            potential = coulomb_potential(charges, positions.detach())
+            coulomb = torch.vmap(
+                lambda x: torch.autograd.grad(potential, charges, x, retain_graph=True)[0]
+            )(eye)
+            matrix = torch.nn.functional.pad(
+                coulomb + torch.diag(hardness[atoms].detach()), (0, 1, 0, 1), value=1.0
             )
-            A = torch.cat(
-                (
-                    A,
-                    torch.ones((1, num_atoms + 1), device=qeq_device, dtype=qeq_dtype),
-                ),
-                dim=0,
-            )
-            A[-1, -1] = A.new_tensor(0.0)
+            matrix[-1, -1] = 0.0
+            inverse = torch.linalg.inv(matrix)[:-1]
 
-            b = -1 * mol_enegs
-            total_q = (
-                data["total_charge"][id_batch_index]
-                if isinstance(data["total_charge"], torch.Tensor)
-                else data["total_charge"]
+            total_charge = torch.as_tensor(data["total_charge"]).to(enegs).reshape(-1)
+            total_charge = total_charge[i if len(total_charge) > 1 else 0].reshape(1)
+            charges = inverse @ torch.cat((-enegs[atoms].detach(), total_charge))
+            charges = charges.requires_grad_()
+            gradient = (
+                enegs[atoms]
+                + hardness[atoms] * charges
+                + coulomb_potential(charges, positions)
             )
-            if isinstance(total_q, torch.Tensor):
-                total_q = total_q.reshape(1).to(device=qeq_device, dtype=qeq_dtype)
-            else:
-                total_q = torch.tensor([total_q], device=qeq_device, dtype=qeq_dtype)
-            b = torch.cat((b, total_q), dim=0)
-
-            charges_solved = torch.linalg.solve(A, b)[:-1]
-            all_charges.append(charges_solved)
+            constraint = charges.sum(0, keepdim=True) - total_charge
+            all_charges.append(charges - inverse @ torch.cat((gradient, constraint)))
 
         return torch.cat(all_charges)
 
@@ -538,15 +505,18 @@ class MACEQEq(torch.nn.Module):
                 src=node_energies, index=data["batch"], dim=-1, dim_size=num_graphs
             )  # [n_graphs,]
             energies.append(energy)
-        enegs_field = torch.sum(
-            data["positions"] * data["external_field"][data["batch"]], dim=1
-        )
         contributions = torch.stack(energies, dim=-1)
         total_energy = torch.sum(contributions, dim=-1)  # [n_graphs, ]
+        if hasattr(self, "applied_potential"):
+            potential, sheet_energy = self.applied_potential(data)
+            enegs_field, total_energy = potential[:, 0, 0], total_energy + sheet_energy
+        else:
+            # The convention on fields is that field is E = grad V.
+            enegs_field = torch.sum(
+                data["positions"] * data["external_field"][data["batch"]], dim=1
+            )
         stacked_enegs = torch.stack(enegs_list, dim=0)
-        enegs = enegs + torch.sum(stacked_enegs, dim=0)
-        # The convention on fields is that field is E = grad V.
-        enegs = enegs + enegs_field
+        enegs = enegs + torch.sum(stacked_enegs, dim=0) + enegs_field
         if self.train_hardness:
             stacked_hardness = torch.stack(hardness_list, dim=0)
             hardness = hardness + torch.sum(stacked_hardness, dim=0)

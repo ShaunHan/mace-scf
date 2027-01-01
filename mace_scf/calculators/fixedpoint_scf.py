@@ -9,6 +9,7 @@ import mace.data
 import mace.tools
 import mace_scf.data
 from mace.tools import torch_geometric, torch_tools, utils
+from mace_scf.electrostatics.applied_potential import SLAB_KEYS
 from mace_scf.electrostatics.fixed_point_options import (
     validate_fixed_point_scf_options,
 )
@@ -233,6 +234,8 @@ class MACEFixedPointSCF(Calculator):
             external_field_key=external_field_key,
             total_charge_key=total_charge_key,
         )
+        if hasattr(self.model, "applied_potential"):
+            self.keyspec.update(info_keys={key: key for key in SLAB_KEYS})
         self.ignore_nonconverged = ignore_nonconverged
         self.save_full_scf_history = save_full_scf_history
         self.scf_restart = scf_restart

@@ -232,7 +232,12 @@ class _LocalSourceModelBase(torch.nn.Module):
             volume=volume,
             pbc=data["pbc"].view(-1, 3),
         )
-        field_energy = torch.sum(total_dipole * external_field, dim=-1)
+        if hasattr(self, "applied_potential"):
+            field_energy = self.applied_potential.energy(
+                {**data, "cell": cell, "external_field": external_field}, charge_density
+            )
+        else:
+            field_energy = torch.sum(total_dipole * external_field, dim=-1)
         return electro_energy + field_energy
 
 @compile_mode("script")
@@ -433,8 +438,8 @@ class LocalSplitCharges(_LocalSourceModelBase):
 
         # fixed formal charges
         edge_fluxes = torch.zeros_like(lengths)  # [n_edges, 1]
-        charge_density[:, 0] += self.formal_charges(data["node_attrs"], data["charges"])
-        FQ = self.formal_charges(data["node_attrs"], data["charges"]) 
+        FQ = self.formal_charges(data["node_attrs"], data["charges"], data)
+        charge_density[:, 0] += FQ
         formal_charge_dipole_contribution = scatter_sum(
             src=data["positions"] * FQ.unsqueeze(-1), 
             index=data["batch"].unsqueeze(-1), 
@@ -724,6 +729,8 @@ class LocalCharges(_LocalSourceModelBase):
             device=data["batch"].device,
             dtype=torch.get_default_dtype(),
         )
+        if hasattr(self, "formal_charges"):
+            charge_density[:, 0] += self.formal_charges(data["node_attrs"], data["charges"], data)
 
         # Interactions
         energies = [e0]
@@ -959,7 +966,7 @@ class FixedChargeBaselinedMACE(_LocalSourceModelBase):
         )
 
         # fixed formal charges
-        charge_density[:, 0] += self.formal_charges(data["node_attrs"], data["charges"])
+        charge_density[:, 0] += self.formal_charges(data["node_attrs"], data["charges"], data)
 
         # Interactions
         energies = [e0]

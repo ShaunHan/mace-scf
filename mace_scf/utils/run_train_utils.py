@@ -6,6 +6,8 @@ from e3nn import o3
 import ast 
 import logging
 from mace_scf import electrostatics
+from mace_scf.electrostatics.applied_potential import AppliedPotential, initialize_levels
+from mace_scf.electrostatics.bonded_blocks import PerSpeciesFormalChargesBlock
 import numpy as np
 from graph_longrange.gto_utils import gto_basis_kspace_cutoff, DisplacedGTOExternalFieldBlock
 from graph_longrange.kspace import compute_k_vectors_flat
@@ -108,8 +110,6 @@ def build_model(
             atomic_inter_shift=mean,
         )
     elif args.model == "FixedChargeBaselinedMACE":
-        formal_charges = ast.literal_eval(args.atomic_formal_charges)
-        assert args.formal_charges_from_data or len(formal_charges) == len(z_table)
         model = electrostatics.FixedChargeBaselinedMACE(
             **model_config,
             interaction_cls_first=mace.modules.interaction_classes[
@@ -124,8 +124,6 @@ def build_model(
             pbc_handling=args.electrostatic_pbc_method,
         )
     elif args.model == "LocalSplitCharges":
-        formal_charges = ast.literal_eval(args.atomic_formal_charges)
-        assert args.formal_charges_from_data or len(formal_charges) == len(z_table)
         model = electrostatics.LocalSplitCharges(
             **model_config,
             interaction_cls_first=mace.modules.interaction_classes[
@@ -222,6 +220,23 @@ def build_model(
     else:
         raise RuntimeError(f"Unknown model: '{args.model}'")
 
+    if args.model != "PotentialResponse":
+        dataset = train_loader.dataset
+        if args.applied_potential:
+            widths = [args.atomic_multipoles_smearing_width]
+            if args.model == "FixedPoint":
+                widths += ast.literal_eval(args.field_feature_widths)
+            model.applied_potential = AppliedPotential(
+                len(z_table), widths, args.fermi_level_offset
+            )
+            initialize_levels(model.applied_potential, z_table.zs, args, dataset)
+            if args.model == "LocalCharges" and atomic_charges is not None:
+                model.formal_charges = PerSpeciesFormalChargesBlock(atomic_charges)
+        elif any(float(data.counter_charge) != 0.0 for data in dataset):
+            raise ValueError("Frames with a counter charge need applied_potential: true")
+        if args.enable_cueq:
+            from .foundation import accelerate_between_e3nn
+            accelerate_between_e3nn(model, args.device)
     return model
 
 
@@ -236,6 +251,8 @@ def get_param_options(model, args):
     readouts = list(model.readouts.parameters())
     if getattr(model, "hubbard", None) is not None:
         readouts += model.hubbard.readouts.parameters()
+    if hasattr(model, "applied_potential"):
+        readouts += model.applied_potential.parameters()
 
     param_options = dict(
         params=[
@@ -432,7 +449,9 @@ class AdamWWithRates(torch.optim.AdamW):
 
 
 def get_formal_charges(model_name, formal_charges_from_data, args_atomic_formal_charges, z_table):
-    if model_name in ["FixedChargeBaselinedMACE", "LocalSplitCharges"]:
+    if model_name in ["FixedChargeBaselinedMACE", "LocalSplitCharges"] or (
+        model_name == "LocalCharges" and ast.literal_eval(args_atomic_formal_charges)
+    ):
         if formal_charges_from_data:
             logging.info("charged models: taking formal charges per config from data")
             atomic_charges = None
@@ -441,16 +460,18 @@ def get_formal_charges(model_name, formal_charges_from_data, args_atomic_formal_
             atomic_charges_dict = ast.literal_eval(args_atomic_formal_charges)
             assert isinstance(atomic_charges_dict, dict)
             missing_atomic_numbers = [
-                atomic_number
+                int(atomic_number)
                 for atomic_number in z_table.zs
                 if atomic_number not in atomic_charges_dict
             ]
             if missing_atomic_numbers:
-                raise ValueError(
-                    "Missing formal charges for atomic numbers: "
-                    f"{missing_atomic_numbers}"
+                logging.info(
+                    f"no formal charges for atomic numbers {missing_atomic_numbers}: these "
+                    "atoms share what the others leave of the total charge of their config"
                 )
-            atomic_charges = np.array([atomic_charges_dict[z] for z in z_table.zs])
+            atomic_charges = np.array(
+                [atomic_charges_dict.get(z, np.nan) for z in z_table.zs]
+            )
         else:
             raise ValueError("--formal_charges_from_data is False, but no formal charges were provided")
         return atomic_charges

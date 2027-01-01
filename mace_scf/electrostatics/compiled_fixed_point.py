@@ -1119,6 +1119,8 @@ class CompiledFixedPointEvaluator:
                 "Compiled fixed-point evaluation is currently implemented "
                 "only for FixedPointCore models."
             )
+        if hasattr(model, "applied_potential"):
+            raise NotImplementedError("Compiled fixed-point evaluation has no applied_potential.")
         if pbc_handling not in ("pbc", "slab"):
             raise ValueError(
                 "Compiled fixed-point evaluation supports only "

@@ -6,7 +6,7 @@ from mace.tools import AtomicNumberTable, torch_geometric, torch_tools
 
 import mace_scf.data
 from mace_scf.electrostatics.atomic_response import INSULATING_LEVEL_RANGE
-from mace_scf.electrostatics.exchange import magnetic_orders, single_turns
+from mace_scf.electrostatics.electronic_states import magnetic_orders, single_turns
 
 SHE_ABSOLUTE_V = 4.44  # Trasatti's absolute SHE potential at 298.15 K, IUPAC
 # moment (Bohr magnetons) of every atom at the start of magnetic_states, large enough to split the bands of any atom

@@ -74,6 +74,9 @@ def extended_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--atomic_multipoles_max_l", type=int, default=1)
     parser.add_argument("--atomic_multipoles_smearing_width", type=float, default=1.5)
     parser.add_argument("--kspace_cutoff_factor", type=float, default=1.0)
+    # the external field and the counter charge of slabs as PotentialResponse has them, energy -P.F, in the models of
+    # atomic charges (AppliedPotential); without it these have the energy +P.external_field and no counter charge
+    parser.add_argument("--applied_potential", type=strict_str2bool, default=False)
     # the weights of the response step at 1/n of the learning rate, n their inputs: for training sets without labels of
     # the levels, the density or the potential, whose levels are held by nothing else (get_param_rates)
     parser.add_argument("--fan_in_rates", type=strict_str2bool, default=False)

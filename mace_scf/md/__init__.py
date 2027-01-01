@@ -1,5 +1,3 @@
-from .logger import NVTPhiMDLogger
-from .nvtphi_langevin import NVTPhiLangevin
-from .nvtphi_verlet import NVTPhiVelocityVerlet
+from .nvtphi import NVTPhiLangevin, NVTPhiMDLogger, NVTPhiVelocityVerlet
 
 __all__ = ["NVTPhiMDLogger", "NVTPhiLangevin", "NVTPhiVelocityVerlet"]
