@@ -21,10 +21,10 @@ BOND_RANGE, BOND_CUTOFF = 1.6, 10
 # hoppings at the start, eta hbar^2/(m r^2) (eV A^2), of ss sigma, sp sigma, pp sigma and pp pi: Harrison's for pp pi,
 # half of it for the sigma bonds, whose energy stays near the bond
 HOPPINGS = tuple(7.62*eta for eta in (-.3, .3, .3, -.63))
-# depth (eV) from the Fermi level beyond which the backbone holds the energy of a state, and widths (eV) over which the
-# energy is rounded where a state crosses the Fermi level: sharp as in DFT, and in a training step wider, since the
-# gradient of a force there grows as one over the width
-DEPTH, ROUNDING, TRAINING_ROUNDING = 1., .001, .01
+# depth (eV) from the Fermi level beyond which the backbone holds the energy of a state, and width (eV) over which the
+# energy is rounded where a state crosses the Fermi level: nearly sharp as in DFT, but the gradient of a force there
+# grows as one over the width
+DEPTH, ROUNDING = 1., .01
 
 
 def near_energy(x, rounding):
@@ -182,6 +182,7 @@ class Hybridization(nn.Module):
         self.shells = 2 if max_l >= 1 else 1
         self.r_max = float(r_max)
         self.bloch_length = float(bloch_length)
+        self.rounding = ROUNDING
         self.bessel = BesselBasis(BOND_RANGE, num_basis)
         self.cutoff = PolynomialCutoff(BOND_RANGE, BOND_CUTOFF)
         self.hopping = nn.Linear(num_basis, 4 if self.shells == 2 else 1, bias=False)
@@ -196,6 +197,10 @@ class Hybridization(nn.Module):
         self.register_buffer('radius', torch.tensor(covalent_radii[list(atomic_numbers)],
                                                     dtype=torch.get_default_dtype()))
         self.register_buffer('occupied', torch.tensor([[True]+[z > 2]*3*(self.shells-1) for z in atomic_numbers]))
+
+    def __setstate__(self, state):
+        # models saved before they had a rounding of their own are ten times sharper outside of their training
+        super().__setstate__({'rounding': .1*ROUNDING, **state})
 
     def blocks(self, amplitude, vectors, lengths, bonds):
         """Hoppings (eV) of every bond between the orbitals of its two atoms, bonds the lengths in units of the
@@ -355,7 +360,7 @@ class Hybridization(nn.Module):
         the Fermi level (eV), each state a Gaussian step of half width width; unit_shifts are the cells of the
         receivers of the edges; training marks a training step. solver is 'dense', one diagonalization of all orbitals
         of a frame for each wave vector, or 'sparse', the same sum from the sets of bonded atoms (spectral_sums)."""
-        rounding = TRAINING_ROUNDING if training else ROUNDING
+        rounding = ROUNDING if training else self.rounding
         species = space.unpack(attrs)
         occupied = self.occupied[species.argmax(-1)]
         bonds = lengths/(species@self.radius)[edge_index].sum(0).clamp(max=self.r_max/BOND_RANGE)[:, None]
