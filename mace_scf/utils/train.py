@@ -25,7 +25,7 @@ from mace.tools.utils import (
 import os
 from mace.tools.scatter import scatter_sum
 from mace_scf.electrostatics.applied_potential import LevelConstants
-from .full_rmse import ResponseErrors, full_rmse_lines
+from .script_utils import ResponseErrors, log_full_rmse
 
 
 def _should_log_grad_summary(opt_step: int, frequency: Optional[int]) -> bool:
@@ -726,8 +726,7 @@ def valid_err_log(
             f"Epoch {epoch}: loss={valid_loss:.4f}, RMSE_E_per_atom={error_e:.1f} meV, RMSE_F={error_f:.1f} meV / A"
         )
     elif log_errors == "FullRMSE":
-        for level, line in full_rmse_lines(valid_loss, eval_metrics, epoch, loss_fn):
-            logging.log(level, line)
+        log_full_rmse(valid_loss, eval_metrics, epoch, loss_fn)
     elif (
         log_errors == "PerAtomRMSEstressvirials"
         and eval_metrics["rmse_stress_per_atom"] is not None
