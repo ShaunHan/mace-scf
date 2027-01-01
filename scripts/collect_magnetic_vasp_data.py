@@ -33,7 +33,7 @@ POTENTIAL_SIGMAS = [1.5]  # [] disables potential collection.
 FMAX_TOL = 10.0  # eV/A: largest atomic force of a kept frame.
 VALID_FRACTION = 0.2
 SPLIT_SEED = 7777
-SKIP_IDS = []  # Original VASP IDs: batch start + output index.
+SKIP_IDS = []  # Original VASP IDs: batch start + output index, as check_convergence_FeCoNiOx.py prints them.
 DOS_STEP = 0.05  # eV: DOS_STEP of mace_scf/data/new_atomic_data.py.
 DOS_RANGE = 10.0  # eV: the total DOS is kept at most this far from the Fermi level.
 HDF_NAME = "fourier_data.hdf"
@@ -49,18 +49,20 @@ OUT_METASTABLE_XYZ = BASE_PATH / "combined_VASP_shifted_valid_metastable.xyz"
 
 
 def get_output_dirs():
-    """The folder of every frame, followed by those of its metastable states, which are inside it."""
+    """The folders of all frames, each with the lowest state of its frame, and then those of the other states, which are
+    inside them. states.json lists the converged ones; without it a restart has not finished, and they are left out."""
     folders = sorted((p for p in BASE_PATH.glob("vasp_*") if p.is_dir()),
                      key=lambda p: int(p.name.split("_")[1]))
     frames = [folder / f"output_{i}" for folder in folders for i in range(CHUNK_SIZE)
               if int(folder.name.split("_")[1]) + i not in SKIP_IDS
               and (folder / f"output_{i}").is_dir()]
-    paths = []
+    metastable = []
     for frame in frames:
-        states = frame / "states.json"
-        names = json.loads(states.read_text())["energies"] if states.is_file() else ()
-        paths += [frame, *(frame / name for name in names if (frame / name).is_dir())]
-    return paths
+        if (frame / "states.json").is_file():
+            states = json.loads((frame / "states.json").read_text())
+            metastable += [frame / name for name in states["energies"]
+                           if name != states["lowest"] and (frame / name).is_dir()]
+    return frames + metastable
 
 
 def read_grid(path, atoms, reader, part="total"):
@@ -158,7 +160,8 @@ def fourier_data(outdir, atoms, parameters, axis, plugin=False):
     if not names:
         return {}
     path = outdir / HDF_NAME
-    if REUSE_HDF and path.is_file():
+    # A restart can leave other VASP files in a folder: a cache that is older than they are does not belong to them.
+    if REUSE_HDF and path.is_file() and path.stat().st_mtime > (outdir / "OUTCAR").stat().st_mtime:
         with h5py.File(path, "r") as handle:
             if handle.attrs["k_cutoff"] != K_CUTOFF or not set(names) <= set(handle):
                 raise ValueError(f"Cache settings differ in {path}; set REUSE_HDF=False")
@@ -483,7 +486,7 @@ def drop_repeats(records):
         if match is not None:
             print(f"Skipping {outdir}: repeats {match}")
             continue
-        if jobs:
+        if jobs and not atoms.info["config_type"].endswith("_metastable"):
             print(f"Note {outdir}: same inputs as {jobs[0][1]} but other results; both are kept")
         jobs.append((atoms, outdir))
         kept.append((atoms, group))
