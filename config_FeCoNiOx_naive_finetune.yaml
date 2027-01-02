@@ -34,7 +34,7 @@ optimizer: adamw
 amsgrad: false
 scheduler: ExponentialLR
 lr_scheduler_gamma: 1.0
-weight_decay: 1.0  # of the layers of the foundation model, to their start
+weight_decay: 0.1  # of the layers of the foundation model, to their start
 field_block_weight_decay: 0.01
 ema: true
 ema_decay: 0.999

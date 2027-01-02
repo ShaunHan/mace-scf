@@ -26,6 +26,7 @@ from pymatgen.io.vasp import Chgcar, Locpot, Outcar
 
 
 BASE_PATH = Path("/gpfs/projects/qm_inorganics/electrocatalysis/FeCoNiOx") / (sys.argv[1] if len(sys.argv) > 1 else "dft")
+COPIES = BASE_PATH.parent / "dft_copies" / "FeCoNiOx_0_639_vasp_init.xyz"  # The input of dft_copies_FeCoNiOx.py.
 PROTO_BASE_PATH = None  # Proto LOCPOTs, only for old runs without their own LOCPOT_proto.
 CHUNK_SIZE = 5
 N_PROCS = 64
@@ -37,7 +38,8 @@ POTENTIAL_SIGMAS = [1.5]  # [] disables potential collection.
 FMAX_TOL = 10.0  # eV/A: largest atomic force of a kept frame.
 VALID_FRACTION = 0.2
 SPLIT_SEED = 7777
-SKIP_IDS = []  # Original VASP IDs: batch start + output index, as check_convergence_FeCoNiOx.py prints them.
+# Original VASP IDs of each folder: batch start + output index, as check_convergence_FeCoNiOx.py prints them.
+SKIP_IDS = {"dft": [], "dft_copies": []}
 DOS_STEP = 0.05  # eV: DOS_STEP of mace_scf/data/new_atomic_data.py.
 DOS_RANGE = 10.0  # eV: the total DOS is kept at most this far from the Fermi level.
 HDF_NAME = "fourier_data.hdf"
@@ -58,7 +60,7 @@ def get_output_dirs():
     folders = sorted((p for p in BASE_PATH.glob("vasp_*") if p.is_dir()),
                      key=lambda p: int(p.name.split("_")[1]))
     frames = [folder / f"output_{i}" for folder in folders for i in range(CHUNK_SIZE)
-              if int(folder.name.split("_")[1]) + i not in SKIP_IDS
+              if int(folder.name.split("_")[1]) + i not in SKIP_IDS[BASE_PATH.name]
               and (folder / f"output_{i}").is_dir()]
     metastable = []
     for frame in frames:
@@ -493,9 +495,12 @@ def drop_repeats(records):
     return kept
 
 
-def split_configs(records):
-    """Keep each VASP batch in one split, without storing group metadata in XYZ, and VALID_FRACTION of the frames in
-    the validation split."""
+def validation_batches(records):
+    """The VASP batches of the validation split: those whose frames have displaced copies, which are training data, or
+    without copies a random draw with VALID_FRACTION of the frames."""
+    if COPIES.is_file() and COPIES.parent != BASE_PATH:
+        copied = {atoms.info["parent"] // CHUNK_SIZE * CHUNK_SIZE for atoms in read(COPIES, ":")}
+        return {group for _, group in records if int(group.split("_")[1]) in copied}
     sizes, groups = {}, {}
     for atoms, group in records:
         sizes[group] = sizes.get(group, 0) + 1
@@ -534,6 +539,12 @@ def split_configs(records):
         if pair is not None:
             valid_groups.add(pair[0])
             valid_groups.discard(pair[1])
+    return valid_groups
+
+
+def split_configs(records):
+    """Keep each VASP batch in one split, without storing group metadata in XYZ."""
+    valid_groups = validation_batches(records)
     train = [atoms for atoms, group in records if group not in valid_groups]
     valid = [atoms for atoms, group in records if group in valid_groups]
     if not train or not valid:
