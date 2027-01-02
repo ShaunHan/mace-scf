@@ -1,5 +1,8 @@
 """Collect training labels directly from the VASP outputs of magnetic systems. Edit the settings below.
 
+    python collect_magnetic_vasp_data.py               the folder dft
+    python collect_magnetic_vasp_data.py dft_copies    the displaced copies of its frames (dft_copies_FeCoNiOx.py)
+
 The workflow is that of collect_vasp_data.py. In addition, a spin-polarized run (ISPIN = 2) has its magnetization
 density, which says in which magnetic state the frame is, and every atom its hubbard_u, U - J in eV, 0 without +U.
 Several magnetic states of one geometry are several frames. vasp_free_energy is the energy of the run, and
@@ -14,6 +17,7 @@ from xml.etree import ElementTree
 import json
 import multiprocessing as mp
 import re
+import sys
 
 import h5py
 import numpy as np
@@ -21,7 +25,7 @@ from ase.io import read, write
 from pymatgen.io.vasp import Chgcar, Locpot, Outcar
 
 
-BASE_PATH = Path("/gpfs/projects/qm_inorganics/electrocatalysis/FeCoNiOx/dft/")
+BASE_PATH = Path("/gpfs/projects/qm_inorganics/electrocatalysis/FeCoNiOx") / (sys.argv[1] if len(sys.argv) > 1 else "dft")
 PROTO_BASE_PATH = None  # Proto LOCPOTs, only for old runs without their own LOCPOT_proto.
 CHUNK_SIZE = 5
 N_PROCS = 64
@@ -302,26 +306,22 @@ def plugin_forces(outdir, forces, normal):
     return forces + (difference.mean(0) @ normal) * normal
 
 
-def vbm_cbm(kpoints):
+def vbm_cbm(kpoints, electrons):
     """The valence band maximum and conduction band minimum at zero temperature, or None.
 
-    In every spin channel the electrons of the run fill its lowest bands at every k point, so that the smearing does
-    not decide which states are filled. None when they fill no whole number of bands (a charged metal) or when the
-    filled bands reach above the empty ones (a metal).
+    The electrons of the run fill the lowest bands of its spin channels, without its occupations: the smearing moves
+    electrons between the bands, and between the channels, of an insulator with a small gap. None when they fill no
+    whole number of bands (a charged metal) or when the filled bands reach above the empty ones (a metal).
     """
     if not kpoints:
         return None
-    full = max(float(np.max(k.f_n)) for k in kpoints)
-    maximum, minimum = -np.inf, np.inf
-    for spin in sorted({k.s for k in kpoints}):
-        channel = [k for k in kpoints if k.s == spin]
-        bands = sum(k.weight * float(np.sum(k.f_n)) for k in channel) / (sum(k.weight for k in channel) * full)
-        filled = int(round(bands))
-        if abs(bands - filled) > 0.01 or not 0 < filled < min(len(k.eps_n) for k in channel):
-            return None
-        levels = [np.sort(np.asarray(k.eps_n)) for k in channel]
-        maximum = max(maximum, max(float(e[filled - 1]) for e in levels))
-        minimum = min(minimum, min(float(e[filled]) for e in levels))
+    spins = sorted({k.s for k in kpoints})
+    bands = np.concatenate([np.transpose([np.sort(k.eps_n) for k in kpoints if k.s == spin]) for spin in spins])
+    filled = int(round(electrons * len(spins) / 2))
+    if abs(electrons * len(spins) / 2 - filled) > 1e-6 or not 0 < filled < len(bands):
+        return None
+    bands = bands[np.argsort(bands.max(1), kind="stable")]
+    maximum, minimum = float(bands[:filled].max()), float(bands[filled:].min())
     return (maximum, minimum) if minimum > maximum else None
 
 
@@ -392,7 +392,7 @@ def collect_job(outdir):
     # MIDGAP), so that its band edges lie half the band gap below and above the Fermi level; a neutral metal has
     # VASP's Fermi level and a band gap of zero; a charged cell keeps VASP's Fermi level and has no band gap
     # label. vasp_dos is counted from this level.
-    edges = vbm_cbm(kpoints)
+    edges = vbm_cbm(kpoints, parameters["nelect"])
     neutral = abs(charge) < 1e-6
     gapped = neutral and edges is not None and edges[1] - edges[0] > 0.1
     folder = outdir.relative_to(BASE_PATH).parts

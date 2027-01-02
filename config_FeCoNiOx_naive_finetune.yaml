@@ -138,7 +138,7 @@ train_schedule:
   3:
     name: stage3
     start: 150
-    end: 199
+    end: 249
     lr: 0.001
     embedding_lr: 0.0001
     interactions_decay_lr: 0.0001
@@ -163,13 +163,39 @@ train_schedule:
       dos: 100.0
   4:
     name: stage4
-    start: 200
+    start: 250
+    end: 349
+    lr: 0.0005
+    embedding_lr: 0.00005
+    interactions_decay_lr: 0.00005
+    interactions_no_decay_lr: 0.00005
+    products_lr: 0.00005
+    loss:
+      energy_per_atom: 1000.0
+      forces: 1000.0
+      dipole: 500.0
+      fourier_density:
+        weight: 100.0
+        smearing_widths: [3.0]
+      fourier_potential:
+        weight: 100.0
+        smearing_widths: [0.0, 1.5]
+      fourier_magnetization_density:
+        weight: 10.0
+        smearing_widths: [1.0]
+      magnetic_forces: 300.0
+      fermi_level: 100.0
+      band_gap: 100.0
+      dos: 100.0
+  5:
+    name: stage5
+    start: 350
     end: 400
-    lr: 0.001
-    embedding_lr: 0.0001
-    interactions_decay_lr: 0.0001
-    interactions_no_decay_lr: 0.0001
-    products_lr: 0.0001
+    lr: 0.0001
+    embedding_lr: 0.00001
+    interactions_decay_lr: 0.00001
+    interactions_no_decay_lr: 0.00001
+    products_lr: 0.00001
     loss:
       energy_per_atom: 1000.0
       forces: 1000.0

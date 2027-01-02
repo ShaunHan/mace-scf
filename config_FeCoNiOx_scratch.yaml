@@ -129,7 +129,7 @@ train_schedule:
     name: stage4
     start: 250
     end: 349
-    lr: 0.001
+    lr: 0.0005
     loss:
       energy_per_atom: 1000.0
       forces: 1000.0
@@ -151,7 +151,7 @@ train_schedule:
     name: stage5
     start: 350
     end: 400
-    lr: 0.001
+    lr: 0.0001
     loss:
       energy_per_atom: 1000.0
       forces: 1000.0
