@@ -1,0 +1,530 @@
+2027-01-01 23:40:19.248 INFO: MACE version: 0.3.16
+2027-01-01 23:40:19.951 INFO: CUDA version: 12.8, CUDA device: 0
+2027-01-01 23:40:19.952 INFO: Configuration: Namespace(config='config.yaml', name='fit_0', seed=7777, work_dir='.', log_dir='logs', model_dir='models', checkpoints_dir='checkpoints', results_dir='results', downloads_dir='./downloads', device='cuda', default_dtype='float64', distributed=False, launcher='slurm', log_level='INFO', plot=True, plot_frequency=0, plot_interaction_e=False, r_max=6.0, radial_type='bessel', num_radial_basis=8, num_cutoff_basis=5, pair_repulsion=False, distance_transform='None', apply_cutoff=True, use_last_readout_only=False, use_embedding_readout=False, interaction='RealAgnosticResidualInteractionBlock', interaction_first='RealAgnosticResidualInteractionBlock', max_ell=3, correlation=3, use_reduced_cg=False, use_so3=False, use_agnostic_product=False, num_interactions=2, MLP_irreps='64x0e', radial_MLP='[64, 64, 64]', hidden_irreps='128x0e + 128x1o', edge_irreps=None, use_edge_irreps_first=False, num_channels=None, max_L=None, gate='silu', num_recursion_steps=1, field_si=False, add_local_electron_energy=False, scaling='rms_forces_scaling', avg_num_neighbors=1, compute_avg_num_neighbors=True, compute_stress=False, compute_forces=True, train_file='/fs/cephfs/data/qm_inorganics/shuang/electrocatalysis/Pt_111/ml_training/data/PtOH_111_0_4365_vasp_sp_train_raw.xyz', valid_file='/fs/cephfs/data/qm_inorganics/shuang/electrocatalysis/Pt_111/ml_training/data/PtOH_111_0_4365_vasp_sp_valid_raw.xyz', valid_fraction=0.1, test_file=None, test_dir=None, multi_processed_test=False, num_workers=0, pin_memory=True, atomic_numbers=None, mean=None, std=None, statistics_file=None, les_arguments=None, E0s='{1: -1.20641362, 8: -1.98585950, 78: -0.60359731}', pseudolabel_replay=False, pseudolabel_replay_compute_stress=False, foundation_filter_elements=True, multiheads_finetuning=True, foundation_head=None, weight_pt_head=1.0, real_pt_data_ratio_threshold=0.1, num_samples_pt=10000, force_mh_ft_lr=False, subselect_pt='random', filter_type_pt='none', allow_random_padding_pt=True, pt_train_file=None, pt_valid_file=None, foundation_model_elements=False, keep_isolated_atoms=False, lora=False, lora_rank=4, lora_alpha=1.0, energy_key=None, forces_key=None, virials_key=None, stress_key=None, dipole_key=None, polarizability_key=None, head_key=None, charges_key=None, elec_temp_key=None, total_spin_key=None, total_charge_key=None, embedding_specs=None, skip_evaluate_heads='pt_head', forces_weight=100.0, swa_forces_weight=100.0, energy_weight=1.0, swa_energy_weight=1000.0, virials_weight=1.0, swa_virials_weight=10.0, stress_weight=1.0, swa_stress_weight=10.0, dipole_weight=1.0, swa_dipole_weight=1.0, swa_polarizability_weight=1.0, polarizability_weight=1.0, config_type_weights={'slab': 1.0, 'bulk': 1.0}, huber_delta=0.01, beta=0.9, beta1_schedulefree=0.9, beta2_schedulefree=0.98, batch_size=16, valid_batch_size=16, lr=0.003, swa_lr=0.001, weight_decay=0.001, lr_params_factors='{"embedding_lr_factor": 1.0, "interactions_lr_factor": 1.0, "products_lr_factor": 1.0, "readouts_lr_factor": 1.0}', freeze=None, scheduler='ExponentialLR', lr_factor=0.8, scheduler_patience=50, lr_scheduler_gamma=1.0, swa=False, start_swa=None, lbfgs=False, ema=True, ema_decay=0.99, max_num_epochs=401, patience=1000, foundation_model=None, foundation_model_kwargs='{}', foundation_model_readout=True, eval_interval=5, keep_checkpoints=True, save_all_checkpoints=False, save_cpu=True, clip_grad=10.0, dry_run=False, enable_cueq=True, only_cueq=False, enable_oeq=False, wandb=False, wandb_dir=None, wandb_project='', wandb_entity='', wandb_name='', wandb_log_hypers=['num_channels', 'max_L', 'correlation', 'lr', 'swa_lr', 'weight_decay', 'batch_size', 'max_num_epochs', 'start_swa', 'energy_weight', 'forces_weight'], amsgrad=False, atomic_multipoles_key=None, electrostatic_potentials_key=None, external_field_key=None, fermi_level_key=None, include_local_electron_energy=True, foundation_head_without_u=None, atomic_multipoles_max_l=1, atomic_multipoles_smearing_width=1.5, kspace_cutoff_factor=1.0, applied_potential=True, fan_in_rates=False, hybridization=False, bloch_length=16.0, newton_linear_solver='direct', hybridization_solver='dense', atomic_formal_charges='{}', formal_charges_from_data=False, field_feature_max_l=1, field_feature_widths='[1.5, 3.0]', dont_include_pbc_corrections=False, include_electrostatic_self_interaction=True, valid_set_seed=7777, quadrupole_feature_corrections=False, electrostatic_pbc_method='mixed_periodic', static_bond_transfer_block='OxidationDependentSymmetricPredictionSourceBlock', oxidation_state_mixer='SumOxidationStateMixer', return_electrostatic_potentials=False, train_schedule=[{'name': 'stage1', 'start': 0, 'end': 49, 'lr': 0.003, 'loss': {'energy_per_atom': {'weight': 100.0}, 'forces': {'weight': 500.0}}, 'fixed_point_training_options': FixedPointTrainingOptions(mode='unroll_scf', scf=FixedPointSCFOptions(num_scf_steps=10, scf_tolerance=1e-06, mixing_parameter=0.3, constant_charge=True, use_autograd_forces=True, initial_density='local_guess', initial_fermi_level='zero'), linear_solve='inverse', fixedpoint_scf_stability=False)}, {'name': 'stage2', 'start': 50, 'end': 149, 'lr': 0.001, 'loss': {'energy_per_atom': {'weight': 1000.0}, 'forces': {'weight': 500.0}}, 'fixed_point_training_options': FixedPointTrainingOptions(mode='unroll_scf', scf=FixedPointSCFOptions(num_scf_steps=10, scf_tolerance=1e-06, mixing_parameter=0.3, constant_charge=True, use_autograd_forces=True, initial_density='local_guess', initial_fermi_level='zero'), linear_solve='inverse', fixedpoint_scf_stability=False)}, {'name': 'stage3', 'start': 150, 'end': 249, 'lr': 0.001, 'loss': {'energy_per_atom': {'weight': 1000.0}, 'forces': {'weight': 500.0}}, 'fixed_point_training_options': FixedPointTrainingOptions(mode='unroll_scf', scf=FixedPointSCFOptions(num_scf_steps=10, scf_tolerance=1e-06, mixing_parameter=0.3, constant_charge=True, use_autograd_forces=True, initial_density='local_guess', initial_fermi_level='zero'), linear_solve='inverse', fixedpoint_scf_stability=False)}, {'name': 'stage4', 'start': 250, 'end': 349, 'lr': 0.0005, 'loss': {'energy_per_atom': {'weight': 1000.0}, 'forces': {'weight': 500.0}}, 'fixed_point_training_options': FixedPointTrainingOptions(mode='unroll_scf', scf=FixedPointSCFOptions(num_scf_steps=10, scf_tolerance=1e-06, mixing_parameter=0.3, constant_charge=True, use_autograd_forces=True, initial_density='local_guess', initial_fermi_level='zero'), linear_solve='inverse', fixedpoint_scf_stability=False)}, {'name': 'stage5', 'start': 350, 'end': 400, 'lr': 0.0001, 'loss': {'energy_per_atom': {'weight': 1000.0}, 'forces': {'weight': 500.0}}, 'fixed_point_training_options': FixedPointTrainingOptions(mode='unroll_scf', scf=FixedPointSCFOptions(num_scf_steps=10, scf_tolerance=1e-06, mixing_parameter=0.3, constant_charge=True, use_autograd_forces=True, initial_density='local_guess', initial_fermi_level='zero'), linear_solve='inverse', fixedpoint_scf_stability=False)}], fixedpoint_update_config={'type': <class 'mace_scf.electrostatics.field_blocks.OneBodyVariableUpdate'>, 'potential_embedding_cls': <class 'mace_scf.electrostatics.field_blocks.BiasedLinearPotentialEmbedding'>, 'nonlinearity_cls': <class 'mace_scf.electrostatics.field_blocks.NoNonLinearity'>}, field_readout_config={'type': <class 'mace_scf.electrostatics.field_blocks.StrictQuadraticFieldEnergyReadout'>}, field_block_weight_decay=0.01, local_charges_weight_decay=5e-07, field_feature_norms='[25.0, 25.0, 1.0, 1.0]', fermi_level_offset=None, field_norm_factor=1.0, oxidation_state_range='(-6.0, 6.0)', polarizable_charges=False, beta_two=0.999, log_on_test_sets=False, scf_convergence_summary=False, use_linear_final_readout=False, include_field_si=False, use_linear_local_charges=False, atom_density_scaling='None', allow_low_density_pbc=False, override_pbc_checks=False, low_density_pbc_max_volume_per_atom=100.0, wandb_watch='off', wandb_watch_log_freq=50, debug_log_grad_summary=False, fixedpoint_initial_charge_head_scale=0.01, heads={'default': {'arrays_keys': {'forces': 'vasp_forces'}, 'info_keys': {'energy': 'vasp_free_energy', 'dipole': 'vasp_dipole', 'external_field': 'external_field', 'fermi_level': 'vasp_efermi', 'fourier_proto_potential': 'vasp_proto_phi_fftn_shifted', 'total_charge': 'total_charge', 'counter_charge': 'counter_charge', 'counter_charge_width': 'counter_charge_width', 'counter_charge_fraction': 'counter_charge_zfrac', 'dipole_correction_fraction': 'dipole_correction_zfrac', 'stress': 'none', 'head': 'head'}}}, error_table='FullRMSE', compute_polarizability=True, restart_latest=False, model='FixedPoint', optimizer='adamw', qeq_charges='autograd', train_hardness=False, read_enegs=False, read_hardness=False, enegs_key=None, default_hardness=2.0, pt_head={})
+2027-01-01 23:40:19.952 INFO: Using the key specifications to parse data:
+2027-01-01 23:40:19.952 INFO: KeySpecification(info_keys={'energy': 'vasp_free_energy', 'dipole': 'vasp_dipole', 'external_field': 'external_field', 'fermi_level': 'vasp_efermi', 'fourier_proto_potential': 'vasp_proto_phi_fftn_shifted', 'total_charge': 'total_charge', 'counter_charge': 'counter_charge', 'counter_charge_width': 'counter_charge_width', 'counter_charge_fraction': 'counter_charge_zfrac', 'dipole_correction_fraction': 'dipole_correction_zfrac', 'stress': 'none', 'head': 'head'}, arrays_keys={'forces': 'vasp_forces'})
+2027-01-01 23:47:45.166 INFO: Training set 1/1 [energy: 3493, dipole components: 3493, external_field: 3493, fermi_level: 3493, fourier_proto_potential: 3493, total_charge: 3493, counter_charge: 3493, counter_charge_width: 1579, counter_charge_fraction: 1579, dipole_correction_fraction: 3493, stress: 0, head: 3493, forces: 3493]
+2027-01-01 23:47:45.194 INFO: Total Training set [energy: 3493, dipole components: 3493, external_field: 3493, fermi_level: 3493, fourier_proto_potential: 3493, total_charge: 3493, counter_charge: 3493, counter_charge_width: 1579, counter_charge_fraction: 1579, dipole_correction_fraction: 3493, stress: 0, head: 3493, forces: 3493]
+2027-01-01 23:48:18.165 INFO: Validation set 1/1 [energy: 873, dipole components: 873, external_field: 873, fermi_level: 873, fourier_proto_potential: 873, total_charge: 873, counter_charge: 873, counter_charge_width: 406, counter_charge_fraction: 406, dipole_correction_fraction: 873, stress: 0, head: 873, forces: 873]
+2027-01-01 23:48:18.168 INFO: Total Validation set [energy: 873, dipole components: 873, external_field: 873, fermi_level: 873, fourier_proto_potential: 873, total_charge: 873, counter_charge: 873, counter_charge_width: 406, counter_charge_fraction: 406, dipole_correction_fraction: 873, stress: 0, head: 873, forces: 873]
+2027-01-01 23:48:18.168 INFO: Total number of configurations: train=3493, valid=873, tests=[]
+2027-01-01 23:48:18.241 INFO: AtomicNumberTable: (np.int64(1), np.int64(8), np.int64(78))
+2027-01-01 23:48:18.242 INFO: Isolated Atomic Energies (E0s) not in training file, using command line argument
+2027-01-01 23:49:13.396 INFO: Atomic energies: [-1.20641362, -1.9858595, -0.60359731]
+2027-01-01 23:49:16.623 INFO: Average number of neighbors: 69.68525158905808
+2027-01-01 23:49:16.658 INFO: computed Fermi level offset -0.49931170913255063
+2027-01-01 23:49:16.659 INFO: using Fermi level offset -0.49931170913255063
+2027-01-01 23:49:16.659 INFO: using normalization for field features [25. 25.  1.  1.]
+2027-01-01 23:49:16.659 INFO: using atom density scaling factors [1. 1. 1.]
+2027-01-01 23:49:16.659 INFO: Building model
+2027-01-01 23:49:16.659 INFO: Hidden irreps: 128x0e + 128x1o
+2027-01-01 23:49:17.931 INFO: Rescaled initial FixedPoint charge heads by 0.01 to keep initial charge predictions small
+2027-01-01 23:49:21.299 INFO: Neutral atoms of [1, 8, 78] from 32 proto potentials (residual 5.8e-05), potential integrals [-28.39, -75.8, -252.39] eV A^3
+2027-01-01 23:49:21.307 INFO: Fermi level offset -5.2090 V: the mean label -0.4993 less the mean vacuum reference 4.7097 V
+2027-01-01 23:49:23.428 INFO: CuEquivariance backbone: ir_mul layout, fused CUDA convolution
+2027-01-01 23:49:23.431 INFO: restart_latest is False; starting from initialized model and optimizer.
+2027-01-01 23:49:23.432 INFO: FixedPointCore(
+  (node_embedding): LinearNodeEmbeddingBlock(
+    (linear): Linear(3x0e -> 128x0e | 384 weights)
+  )
+  (radial_embedding): RadialEmbeddingBlock(
+    (bessel_fn): BesselBasis(r_max=6.0, num_basis=8, trainable=False)
+    (cutoff_fn): PolynomialCutoff(p=5, r_max=6.0)
+  )
+  (spherical_harmonics): SphericalHarmonics()
+  (atomic_energies_fn): AtomicEnergiesBlock(energies=[[-1.2064, -1.9859, -0.6036]])
+  (interactions): ModuleList(
+    (0): ReplayInteraction(
+      (block): RealAgnosticResidualInteractionBlock(
+        (linear_up): Linear(
+          shared_weights=True, internal_weights=True, weight_numel=16384
+          (transpose_in): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+          (transpose_out): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+          (f): ╭ a=[16384:1⨯(128,128)] b=[128:1⨯(1,128)] -> C=[128:1⨯(1,128)]
+          ╰─ []·a[uv]·b[iu]➜C[iv] ─ num_paths=1 i=1 u=128 v=128
+          SegmentedPolynomial(
+            (m): SegmentedPolynomialNaive(
+              (graphs): ModuleList(
+                (0): uv,iu,iv operands=[(128, 128)],[(1, 128)],[(1, 128)] paths=[op0[0]*op1[0]*op2[0]*0.09]
+              )
+            )
+            (fallback): SegmentedPolynomialNaive(
+              (graphs): ModuleList(
+                (0): uv,iu,iv operands=[(128, 128)],[(1, 128)],[(1, 128)] paths=[op0[0]*op1[0]*op2[0]*0.09]
+              )
+            )
+          )
+        )
+        (conv_tp): FusedConvolution(
+          (fused): ╭ a=[512:4⨯(128)] b=[128:1⨯(128)] c=[16:16⨯()] -> D=[2048:16⨯(128)]
+          ╰─ []·a[u]·b[u]·c[]➜D[u] ─ num_paths=16 u=128
+          SegmentedPolynomial(
+            (m): SegmentedPolynomialFromUniform1dJit()
+            (fallback): SegmentedPolynomialFromUniform1dJit()
+          )
+          (unfused): ChannelWiseTensorProduct(
+            shared_weights=False, internal_weights=False, weight_numel=512
+            (transpose_in1): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+            (transpose_in2): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+            (transpose_out): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+            (f): ╭ a=[512:4⨯(128,1)] b=[128:1⨯(1,128)] c=[16:(1,1)+(3,1)+(5,1)+...] -> D=[2048:(1,128,1)+(3,128,1)+...]
+            ╰─ [ijk]·a[uv]·b[iu]·c[jv]➜D[kuv] ─ num_paths=4 i=1 j={1, 3, 5, 7} k={1, 3, 5, 7} u=128 v=1
+            SegmentedPolynomial(
+              (m): SegmentedPolynomialFromUniform1dJit()
+              (fallback): SegmentedPolynomialFromUniform1dJit()
+            )
+          )
+        )
+        (conv_tp_weights): FullyConnectedNet[8, 64, 64, 64, 512]
+        (linear): Linear(
+          shared_weights=True, internal_weights=True, weight_numel=65536
+          (transpose_in): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+          (transpose_out): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+          (f): ╭ a=[65536:4⨯(128,128)] b=[2048:(1,128)+(3,128)+...] -> C=[2048:(1,128)+(3,128)+...]
+          ╰─ []·a[uv]·b[iu]➜C[iv] ─ num_paths=4 i={1, 3, 5, 7} u=128 v=128
+          SegmentedPolynomial(
+            (m): SegmentedPolynomialNaive(
+              (graphs): ModuleList(
+                (0): uv,iu,iv sizes=65536,2048,2048 num_segments=4,4,4 num_paths=4 i={1, 3, 5, 7} u=128 v=128
+              )
+            )
+            (fallback): SegmentedPolynomialNaive(
+              (graphs): ModuleList(
+                (0): uv,iu,iv sizes=65536,2048,2048 num_segments=4,4,4 num_paths=4 i={1, 3, 5, 7} u=128 v=128
+              )
+            )
+          )
+        )
+        (skip_tp): FullyConnectedTensorProduct(
+          shared_weights=True, internal_weights=True, weight_numel=49152
+          (transpose_in1): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+          (transpose_in2): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+          (transpose_out): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+          (f): ╭ a=[49152:1⨯(128,3,128)] b=[128:1⨯(1,128)] c=[3:1⨯(1,3)] -> D=[512:(1,128)+(3,128)]
+          ╰─ [ijk]·a[uvw]·b[iu]·c[jv]➜D[kw] ─ num_paths=1 i=1 j=1 k={1, 3} u=128 v=3 w=128
+          SegmentedPolynomial(
+            (m): SegmentedPolynomialNaive(
+              (graphs): ModuleList(
+                (0): uvw,iu,jv,kw+ijk sizes=49152,128,3,512 num_segments=1,1,1,2 num_paths=1 i=1 j=1 k={1, 3} u=128 v=3 w=128
+              )
+            )
+            (fallback): SegmentedPolynomialNaive(
+              (graphs): ModuleList(
+                (0): uvw,iu,jv,kw+ijk sizes=49152,128,3,512 num_segments=1,1,1,2 num_paths=1 i=1 j=1 k={1, 3} u=128 v=3 w=128
+              )
+            )
+          )
+        )
+        (reshape): reshape_irreps()
+      )
+    )
+    (1): ReplayInteraction(
+      (block): RealAgnosticResidualInteractionBlock(
+        (linear_up): Linear(
+          shared_weights=True, internal_weights=True, weight_numel=32768
+          (transpose_in): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+          (transpose_out): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+          (f): ╭ a=[32768:2⨯(128,128)] b=[512:(1,128)+(3,128)] -> C=[512:(1,128)+(3,128)]
+          ╰─ []·a[uv]·b[iu]➜C[iv] ─ num_paths=2 i={1, 3} u=128 v=128
+          SegmentedPolynomial(
+            (m): SegmentedPolynomialNaive(
+              (graphs): ModuleList(
+                (0): uv,iu,iv sizes=32768,512,512 num_segments=2,2,2 num_paths=2 i={1, 3} u=128 v=128
+              )
+            )
+            (fallback): SegmentedPolynomialNaive(
+              (graphs): ModuleList(
+                (0): uv,iu,iv sizes=32768,512,512 num_segments=2,2,2 num_paths=2 i={1, 3} u=128 v=128
+              )
+            )
+          )
+        )
+        (conv_tp): FusedConvolution(
+          (fused): ╭ a=[1280:10⨯(128)] b=[512:4⨯(128)] c=[16:16⨯()] -> D=[5120:40⨯(128)]
+          ╰─ []·a[u]·b[u]·c[]➜D[u] ─ num_paths=86 u=128
+          SegmentedPolynomial(
+            (m): SegmentedPolynomialFromUniform1dJit()
+            (fallback): SegmentedPolynomialFromUniform1dJit()
+          )
+          (unfused): ChannelWiseTensorProduct(
+            shared_weights=False, internal_weights=False, weight_numel=1280
+            (transpose_in1): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+            (transpose_in2): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+            (transpose_out): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+            (f): ╭ a=[1280:10⨯(128,1)] b=[512:(1,128)+(3,128)] c=[16:(1,1)+(3,1)+(5,1)+...] -> D=[5120:(1,128,1)+(1,128,1)+...]
+            ╰─ [ijk]·a[uv]·b[iu]·c[jv]➜D[kuv] ─ num_paths=10 i={1, 3} j={1, 3, 5, 7} k={1, 3, 5, 7} u=128 v=1
+            SegmentedPolynomial(
+              (m): SegmentedPolynomialFromUniform1dJit()
+              (fallback): SegmentedPolynomialFromUniform1dJit()
+            )
+          )
+        )
+        (conv_tp_weights): FullyConnectedNet[8, 64, 64, 64, 1280]
+        (linear): Linear(
+          shared_weights=True, internal_weights=True, weight_numel=163840
+          (transpose_in): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+          (transpose_out): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+          (f): ╭ a=[163840:10⨯(128,128)] b=[5120:(1,128)+(1,128)+...] -> C=[2048:(1,128)+(3,128)+...]
+          ╰─ []·a[uv]·b[iu]➜C[iv] ─ num_paths=10 i={1, 3, 5, 7} u=128 v=128
+          SegmentedPolynomial(
+            (m): SegmentedPolynomialNaive(
+              (graphs): ModuleList(
+                (0): uv,iu,iv sizes=163840,5120,2048 num_segments=10,10,4 num_paths=10 i={1, 3, 5, 7} u=128 v=128
+              )
+            )
+            (fallback): SegmentedPolynomialNaive(
+              (graphs): ModuleList(
+                (0): uv,iu,iv sizes=163840,5120,2048 num_segments=10,10,4 num_paths=10 i={1, 3, 5, 7} u=128 v=128
+              )
+            )
+          )
+        )
+        (skip_tp): FullyConnectedTensorProduct(
+          shared_weights=True, internal_weights=True, weight_numel=98304
+          (transpose_in1): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+          (transpose_in2): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+          (transpose_out): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+          (f): ╭ a=[98304:2⨯(128,3,128)] b=[512:(1,128)+(3,128)] c=[3:1⨯(1,3)] -> D=[512:(1,128)+(3,128)]
+          ╰─ [ijk]·a[uvw]·b[iu]·c[jv]➜D[kw] ─ num_paths=2 i={1, 3} j=1 k={1, 3} u=128 v=3 w=128
+          SegmentedPolynomial(
+            (m): SegmentedPolynomialNaive(
+              (graphs): ModuleList(
+                (0): uvw,iu,jv,kw+ijk sizes=98304,512,3,512 num_segments=2,2,1,2 num_paths=2 i={1, 3} j=1 k={1, 3} u=128 v=3 w=128
+              )
+            )
+            (fallback): SegmentedPolynomialNaive(
+              (graphs): ModuleList(
+                (0): uvw,iu,jv,kw+ijk sizes=98304,512,3,512 num_segments=2,2,1,2 num_paths=2 i={1, 3} j=1 k={1, 3} u=128 v=3 w=128
+              )
+            )
+          )
+        )
+        (reshape): reshape_irreps()
+      )
+    )
+  )
+  (products): ModuleList(
+    (0-1): 2 x ReplayProduct(
+      (block): EquivariantProductBasisBlock(
+        (symmetric_contractions): SymmetricContraction(
+          contraction_degree=3, weight_shape=(86, 128)
+          (transpose_in): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+          (transpose_out): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+          (f): ╭ a=[3712:29⨯(128)] b=[2048:16⨯(128)] -> C=[512:4⨯(128)]
+          │  []·a[u]·b[u]➜C[u] ─────────── num_paths=4 u=128
+          │  []·a[u]·b[u]·b[u]➜C[u] ────── num_paths=86 u=128
+          ╰─ []·a[u]·b[u]·b[u]·b[u]➜C[u] ─ num_paths=1949 u=128
+          SegmentedPolynomial(
+            (m): SegmentedPolynomialFromUniform1dJit()
+            (fallback): SegmentedPolynomialFromUniform1dJit()
+          )
+        )
+        (linear): Linear(
+          shared_weights=True, internal_weights=True, weight_numel=32768
+          (transpose_in): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+          (transpose_out): TransposeIrrepsLayout((irrep,mul) -> (irrep,mul))
+          (f): ╭ a=[32768:2⨯(128,128)] b=[512:(1,128)+(3,128)] -> C=[512:(1,128)+(3,128)]
+          ╰─ []·a[uv]·b[iu]➜C[iv] ─ num_paths=2 i={1, 3} u=128 v=128
+          SegmentedPolynomial(
+            (m): SegmentedPolynomialNaive(
+              (graphs): ModuleList(
+                (0): uv,iu,iv sizes=32768,512,512 num_segments=2,2,2 num_paths=2 i={1, 3} u=128 v=128
+              )
+            )
+            (fallback): SegmentedPolynomialNaive(
+              (graphs): ModuleList(
+                (0): uv,iu,iv sizes=32768,512,512 num_segments=2,2,2 num_paths=2 i={1, 3} u=128 v=128
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+  (readouts): ModuleList(
+    (0): LinearReadoutBlock(
+      (linear): Linear(128x0e+128x1o -> 1x0e | 128 weights)
+    )
+    (1): NonLinearReadoutBlock(
+      (linear_1): Linear(128x0e+128x1o -> 64x0e | 8192 weights)
+      (non_linearity): Activation [x] (64x0e -> 64x0e)
+      (linear_2): Linear(64x0e -> 1x0e | 64 weights)
+    )
+  )
+  (electric_potential_descriptor): GTOElectrostaticFeatures(
+    (density_basis): GTOBasis(
+      (radial_spline): RadialIntegralDirect()
+      (spherical_harmonics): SphericalHarmonics()
+    )
+    (feature_basis): GTOBasis(
+      (radial_spline): RadialIntegralDirect()
+      (spherical_harmonics): SphericalHarmonics()
+    )
+    (self_interaction_terms): GTOSelfInteractionBlock()
+    (realspace_features): RealSpaceFiniteDifferenceElectrostaticFeatures(
+      (self_interaction): GTOSelfInteractionBlock()
+    )
+    (non_periodic_correction_terms): NonPeriodicFeatureCorrections(
+      (self_field): CorrectivePotentialBlock()
+      (displaced_interactions): GTOInternalFieldtoFeaturesBlock()
+    )
+  )
+  (lr_source_maps): ModuleList(
+    (0-1): 2 x GeneralNonLinearBiasReadoutBlock(
+      (equivariant_nonlin): Gate (64x0e -> 64x0e)
+      (linear_1): Linear(128x0e+128x1o -> 64x0e | 8192 weights)
+      (linear_mid): Linear(64x0e -> 64x0e | 4096 weights)
+      (linear_2): Linear(64x0e -> 1x0e+1x1o | 64 weights)
+    )
+  )
+  (field_dependent_charges_map): OneBodyVariableUpdate(
+    (potential_embedding): BiasedLinearPotentialEmbedding(
+      (prod): FullyConnectedTensorProduct(2x0e+2x1o x 3x0e -> 128x0e+128x1o | 1536 paths | 1536 weights)
+      (node_feats_linear): Linear(128x0e+128x1o -> 128x0e+128x1o | 32768 weights)
+    )
+    (dot_products): TensorProduct(128x0e+128x1o x 128x0e+128x1o -> 128x0e | 32768 paths | 32768 weights)
+    (nonlinearity): NoNonLinearity()
+    (tp_out): TensorProduct(128x0e+128x1o x 128x0e -> 128x0e+128x1o | 32768 paths | 32768 weights)
+    (element_select_out): FullyConnectedTensorProduct(128x0e+128x1o x 3x0e -> 1x0e+1x1o | 768 paths | 768 weights)
+  )
+  (local_electron_energy): StrictQuadraticFieldEnergyReadout(
+    (linear_qa): Linear(1x0e+1x1o -> 32x0e+32x1o | 64 weights)
+    (linear_va): Linear(2x0e+2x1o -> 32x0e+32x1o | 128 weights)
+    (qv_tp): FullyConnectedTensorProduct(32x0e+32x1o x 32x0e+32x1o -> 32x0e | 65536 paths | 65536 weights)
+    (tp_down): FullyConnectedTensorProduct(32x0e x 128x0e+128x1o -> 1x0e | 4096 paths | 4096 weights)
+  )
+  (external_field_contribution): DisplacedGTOExternalFieldBlock()
+  (external_field_contribution_internal): GTOInternalFieldtoFeaturesBlock()
+  (coulomb_energy): GTOElectrostaticEnergy(
+    (density_basis): GTOBasis(
+      (radial_spline): RadialIntegralDirect()
+      (spherical_harmonics): SphericalHarmonics()
+    )
+    (self_interaction_terms): GTOSelfInteractionBlock()
+    (realspace_energy): RealSpaceFiniteDiffereneEnergy(
+      (self_interaction): GTOSelfInteractionBlock()
+    )
+    (monopole_dipole_correction): MonopoleDipoleCorrectionBlock()
+  )
+  (layer_feature_mixer): MultiLayerFeatureMixer(
+    (linears): ModuleList(
+      (0-1): 2 x Linear(128x0e+128x1o -> 128x0e+128x1o | 32768 weights)
+    )
+  )
+  (applied_potential): AppliedPotential()
+)
+2027-01-01 23:49:23.435 INFO: Number of parameters: 959105
+2027-01-01 23:49:23.435 INFO: Optimizer: AdamWWithRates (
+Parameter Group 0
+    amsgrad: False
+    betas: (0.9, 0.999)
+    capturable: False
+    decoupled_weight_decay: True
+    differentiable: False
+    eps: 1e-08
+    foreach: None
+    fused: None
+    initial_lr: 0.003
+    lr: 0.003
+    maximize: False
+    name: embedding
+    weight_decay: 0.0
+
+Parameter Group 1
+    amsgrad: False
+    betas: (0.9, 0.999)
+    capturable: False
+    decoupled_weight_decay: True
+    differentiable: False
+    eps: 1e-08
+    foreach: None
+    fused: None
+    initial_lr: 0.003
+    lr: 0.003
+    maximize: False
+    name: interactions_decay
+    weight_decay: 0.001
+
+Parameter Group 2
+    amsgrad: False
+    betas: (0.9, 0.999)
+    capturable: False
+    decoupled_weight_decay: True
+    differentiable: False
+    eps: 1e-08
+    foreach: None
+    fused: None
+    initial_lr: 0.003
+    lr: 0.003
+    maximize: False
+    name: interactions_no_decay
+    weight_decay: 0.0
+
+Parameter Group 3
+    amsgrad: False
+    betas: (0.9, 0.999)
+    capturable: False
+    decoupled_weight_decay: True
+    differentiable: False
+    eps: 1e-08
+    foreach: None
+    fused: None
+    initial_lr: 0.003
+    lr: 0.003
+    maximize: False
+    name: products
+    weight_decay: 0.001
+
+Parameter Group 4
+    amsgrad: False
+    betas: (0.9, 0.999)
+    capturable: False
+    decoupled_weight_decay: True
+    differentiable: False
+    eps: 1e-08
+    foreach: None
+    fused: None
+    initial_lr: 0.003
+    lr: 0.003
+    maximize: False
+    name: readouts
+    weight_decay: 0.0
+
+Parameter Group 5
+    amsgrad: False
+    betas: (0.9, 0.999)
+    capturable: False
+    decoupled_weight_decay: True
+    differentiable: False
+    eps: 1e-08
+    foreach: None
+    fused: None
+    initial_lr: 0.003
+    lr: 0.003
+    maximize: False
+    name: lr_source_maps
+    weight_decay: 5e-07
+
+Parameter Group 6
+    amsgrad: False
+    betas: (0.9, 0.999)
+    capturable: False
+    decoupled_weight_decay: True
+    differentiable: False
+    eps: 1e-08
+    foreach: None
+    fused: None
+    initial_lr: 0.003
+    lr: 0.003
+    maximize: False
+    name: field_dependent_charges_map
+    weight_decay: 0.01
+
+Parameter Group 7
+    amsgrad: False
+    betas: (0.9, 0.999)
+    capturable: False
+    decoupled_weight_decay: True
+    differentiable: False
+    eps: 1e-08
+    foreach: None
+    fused: None
+    initial_lr: 0.003
+    lr: 0.003
+    maximize: False
+    name: local_electron_energy
+    weight_decay: 0.001
+
+Parameter Group 8
+    amsgrad: False
+    betas: (0.9, 0.999)
+    capturable: False
+    decoupled_weight_decay: True
+    differentiable: False
+    eps: 1e-08
+    foreach: None
+    fused: None
+    initial_lr: 0.003
+    lr: 0.003
+    maximize: False
+    name: layer_feature_mixer
+    weight_decay: 0.001
+)
+2027-01-01 23:49:23.436 INFO: WeightedLoss(energy_per_atom_weight=100.0, forces_weight=500.0, )
+2027-01-01 23:49:23.436 INFO: FixedPointWrapper: mode=unroll_scf, scf_options=FixedPointSCFOptions(num_scf_steps=10, scf_tolerance=1e-06, mixing_parameter=0.3, constant_charge=True, use_autograd_forces=True, initial_density='local_guess', initial_fermi_level='zero'), linear_solve=inverse, fixedpoint_scf_stability=False
+2027-01-01 23:49:23.436 INFO: Setting global learning rate to 0.003
+2027-01-01 23:49:23.436 INFO: Using gradient clipping with tolerance=10.000
+2027-01-01 23:53:24.914 INFO: Epoch 0: loss=13.9367, RMSE_E_per_atom=22.0 meV, RMSE_F=156.9 meV / A, RMSE_Mu_per_atom=57.44 meA, RMSE_EF=11464.3 meV
+2027-01-02 00:01:07.250 INFO: Epoch 5: loss=2.6268, RMSE_E_per_atom=7.6 meV, RMSE_F=67.7 meV / A, RMSE_Mu_per_atom=48.10 meA, RMSE_EF=7880.4 meV
+2027-01-02 00:08:39.549 INFO: Epoch 10: loss=1.2335, RMSE_E_per_atom=4.0 meV, RMSE_F=47.1 meV / A, RMSE_Mu_per_atom=31.38 meA, RMSE_EF=6845.9 meV
+2027-01-02 00:16:19.046 INFO: Epoch 15: loss=0.9208, RMSE_E_per_atom=3.9 meV, RMSE_F=40.9 meV / A, RMSE_Mu_per_atom=23.77 meA, RMSE_EF=5928.4 meV
+2027-01-02 00:23:58.408 INFO: Epoch 20: loss=0.7253, RMSE_E_per_atom=4.0 meV, RMSE_F=36.4 meV / A, RMSE_Mu_per_atom=12.40 meA, RMSE_EF=4994.8 meV
+2027-01-02 00:31:34.128 INFO: Epoch 25: loss=0.5931, RMSE_E_per_atom=3.4 meV, RMSE_F=33.0 meV / A, RMSE_Mu_per_atom=4.59 meA, RMSE_EF=3744.4 meV
+2027-01-02 00:39:05.545 INFO: Epoch 30: loss=0.5440, RMSE_E_per_atom=3.0 meV, RMSE_F=31.6 meV / A, RMSE_Mu_per_atom=3.37 meA, RMSE_EF=3156.6 meV
+2027-01-02 00:46:31.771 INFO: Epoch 35: loss=0.4636, RMSE_E_per_atom=2.3 meV, RMSE_F=29.3 meV / A, RMSE_Mu_per_atom=2.88 meA, RMSE_EF=4254.4 meV
+2027-01-02 00:53:58.266 INFO: Epoch 40: loss=0.4273, RMSE_E_per_atom=2.1 meV, RMSE_F=28.2 meV / A, RMSE_Mu_per_atom=3.20 meA, RMSE_EF=3487.7 meV
+2027-01-02 01:01:24.757 INFO: Epoch 45: loss=0.3958, RMSE_E_per_atom=1.6 meV, RMSE_F=27.1 meV / A, RMSE_Mu_per_atom=3.60 meA, RMSE_EF=3113.9 meV
+2027-01-02 01:07:16.320 INFO: Training complete
+2027-01-02 01:07:16.339 INFO: WeightedLoss(energy_per_atom_weight=1000.0, forces_weight=500.0, )
+2027-01-02 01:07:16.340 INFO: FixedPointWrapper: mode=unroll_scf, scf_options=FixedPointSCFOptions(num_scf_steps=10, scf_tolerance=1e-06, mixing_parameter=0.3, constant_charge=True, use_autograd_forces=True, initial_density='local_guess', initial_fermi_level='zero'), linear_solve=inverse, fixedpoint_scf_stability=False
+2027-01-02 01:07:16.340 INFO: Setting global learning rate to 0.001
+2027-01-02 01:07:16.341 INFO: Using gradient clipping with tolerance=10.000
+2027-01-02 01:08:56.896 INFO: Epoch 50: loss=0.3670, RMSE_E_per_atom=1.5 meV, RMSE_F=26.0 meV / A, RMSE_Mu_per_atom=4.04 meA, RMSE_EF=3520.4 meV
+2027-01-02 01:16:23.250 INFO: Epoch 55: loss=0.3387, RMSE_E_per_atom=0.8 meV, RMSE_F=25.1 meV / A, RMSE_Mu_per_atom=4.16 meA, RMSE_EF=4905.1 meV
+2027-01-02 01:23:48.400 INFO: Epoch 60: loss=0.3287, RMSE_E_per_atom=0.8 meV, RMSE_F=24.7 meV / A, RMSE_Mu_per_atom=4.23 meA, RMSE_EF=6145.4 meV
+2027-01-02 01:31:13.294 INFO: Epoch 65: loss=0.3171, RMSE_E_per_atom=0.8 meV, RMSE_F=24.3 meV / A, RMSE_Mu_per_atom=4.16 meA, RMSE_EF=5649.3 meV
+2027-01-02 01:38:38.442 INFO: Epoch 70: loss=0.3053, RMSE_E_per_atom=0.8 meV, RMSE_F=23.8 meV / A, RMSE_Mu_per_atom=4.15 meA, RMSE_EF=6035.5 meV
+2027-01-02 01:46:03.164 INFO: Epoch 75: loss=0.2984, RMSE_E_per_atom=0.8 meV, RMSE_F=23.6 meV / A, RMSE_Mu_per_atom=4.31 meA, RMSE_EF=6416.0 meV
+2027-01-02 01:53:27.940 INFO: Epoch 80: loss=0.2915, RMSE_E_per_atom=0.8 meV, RMSE_F=23.3 meV / A, RMSE_Mu_per_atom=4.27 meA, RMSE_EF=6731.5 meV
+2027-01-02 02:00:52.542 INFO: Epoch 85: loss=0.2927, RMSE_E_per_atom=0.8 meV, RMSE_F=23.2 meV / A, RMSE_Mu_per_atom=4.17 meA, RMSE_EF=6547.4 meV
+2027-01-02 02:08:17.407 INFO: Epoch 90: loss=0.2695, RMSE_E_per_atom=0.8 meV, RMSE_F=22.4 meV / A, RMSE_Mu_per_atom=4.07 meA, RMSE_EF=6979.1 meV
+2027-01-02 02:15:43.140 INFO: Epoch 95: loss=0.2656, RMSE_E_per_atom=0.7 meV, RMSE_F=22.2 meV / A, RMSE_Mu_per_atom=4.11 meA, RMSE_EF=7072.0 meV
+2027-01-02 02:23:08.771 INFO: Epoch 100: loss=0.2577, RMSE_E_per_atom=0.8 meV, RMSE_F=21.8 meV / A, RMSE_Mu_per_atom=4.06 meA, RMSE_EF=7204.5 meV
+2027-01-02 02:30:34.134 INFO: Epoch 105: loss=0.2570, RMSE_E_per_atom=0.9 meV, RMSE_F=21.7 meV / A, RMSE_Mu_per_atom=4.02 meA, RMSE_EF=7372.7 meV
+2027-01-02 02:37:59.420 INFO: Epoch 110: loss=0.2560, RMSE_E_per_atom=0.8 meV, RMSE_F=21.6 meV / A, RMSE_Mu_per_atom=3.79 meA, RMSE_EF=7326.6 meV
+2027-01-02 02:45:24.570 INFO: Epoch 115: loss=0.2464, RMSE_E_per_atom=0.8 meV, RMSE_F=21.2 meV / A, RMSE_Mu_per_atom=3.73 meA, RMSE_EF=7479.6 meV
+2027-01-02 02:52:49.402 INFO: Epoch 120: loss=0.2519, RMSE_E_per_atom=0.8 meV, RMSE_F=21.4 meV / A, RMSE_Mu_per_atom=3.76 meA, RMSE_EF=7536.8 meV
+2027-01-02 03:00:14.583 INFO: Epoch 125: loss=0.2425, RMSE_E_per_atom=0.8 meV, RMSE_F=20.9 meV / A, RMSE_Mu_per_atom=3.55 meA, RMSE_EF=7671.6 meV
+2027-01-02 03:07:39.573 INFO: Epoch 130: loss=0.2390, RMSE_E_per_atom=0.8 meV, RMSE_F=20.7 meV / A, RMSE_Mu_per_atom=3.31 meA, RMSE_EF=7644.2 meV
+2027-01-02 03:15:05.900 INFO: Epoch 135: loss=0.2366, RMSE_E_per_atom=0.9 meV, RMSE_F=20.4 meV / A, RMSE_Mu_per_atom=3.06 meA, RMSE_EF=7654.3 meV
+2027-01-02 03:22:30.452 INFO: Epoch 140: loss=0.2390, RMSE_E_per_atom=0.8 meV, RMSE_F=20.4 meV / A, RMSE_Mu_per_atom=2.81 meA, RMSE_EF=7688.2 meV
+2027-01-02 03:29:55.498 INFO: Epoch 145: loss=0.2397, RMSE_E_per_atom=0.8 meV, RMSE_F=20.3 meV / A, RMSE_Mu_per_atom=2.66 meA, RMSE_EF=7562.1 meV
+2027-01-02 03:35:42.335 INFO: Training complete
+2027-01-02 03:35:42.354 INFO: WeightedLoss(energy_per_atom_weight=1000.0, forces_weight=500.0, )
+2027-01-02 03:35:42.354 INFO: FixedPointWrapper: mode=unroll_scf, scf_options=FixedPointSCFOptions(num_scf_steps=10, scf_tolerance=1e-06, mixing_parameter=0.3, constant_charge=True, use_autograd_forces=True, initial_density='local_guess', initial_fermi_level='zero'), linear_solve=inverse, fixedpoint_scf_stability=False
+2027-01-02 03:35:42.354 INFO: Setting global learning rate to 0.001
+2027-01-02 03:35:42.355 INFO: Using gradient clipping with tolerance=10.000
+2027-01-02 03:37:20.246 INFO: Epoch 150: loss=0.2308, RMSE_E_per_atom=0.8 meV, RMSE_F=19.9 meV / A, RMSE_Mu_per_atom=2.46 meA, RMSE_EF=7456.1 meV
+2027-01-02 03:44:44.927 INFO: Epoch 155: loss=0.2254, RMSE_E_per_atom=0.8 meV, RMSE_F=19.6 meV / A, RMSE_Mu_per_atom=2.38 meA, RMSE_EF=7437.6 meV
+2027-01-02 03:52:09.522 INFO: Epoch 160: loss=0.2225, RMSE_E_per_atom=0.8 meV, RMSE_F=19.5 meV / A, RMSE_Mu_per_atom=2.44 meA, RMSE_EF=7368.9 meV
+2027-01-02 03:59:34.255 INFO: Epoch 165: loss=0.2173, RMSE_E_per_atom=0.8 meV, RMSE_F=19.3 meV / A, RMSE_Mu_per_atom=2.16 meA, RMSE_EF=7337.3 meV
+2027-01-02 04:06:59.076 INFO: Epoch 170: loss=0.2071, RMSE_E_per_atom=0.7 meV, RMSE_F=18.8 meV / A, RMSE_Mu_per_atom=2.38 meA, RMSE_EF=7479.2 meV
+2027-01-02 04:14:23.831 INFO: Epoch 175: loss=0.1970, RMSE_E_per_atom=0.7 meV, RMSE_F=18.3 meV / A, RMSE_Mu_per_atom=2.38 meA, RMSE_EF=7417.9 meV
+2027-01-02 04:21:48.358 INFO: Epoch 180: loss=0.1923, RMSE_E_per_atom=0.7 meV, RMSE_F=18.1 meV / A, RMSE_Mu_per_atom=2.44 meA, RMSE_EF=7317.1 meV
+2027-01-02 04:29:12.738 INFO: Epoch 185: loss=0.1917, RMSE_E_per_atom=0.7 meV, RMSE_F=18.1 meV / A, RMSE_Mu_per_atom=2.51 meA, RMSE_EF=7397.2 meV
+2027-01-02 04:36:37.180 INFO: Epoch 190: loss=0.1860, RMSE_E_per_atom=0.6 meV, RMSE_F=17.8 meV / A, RMSE_Mu_per_atom=2.62 meA, RMSE_EF=7312.6 meV
+2027-01-02 04:44:01.708 INFO: Epoch 195: loss=0.1825, RMSE_E_per_atom=0.7 meV, RMSE_F=17.7 meV / A, RMSE_Mu_per_atom=2.72 meA, RMSE_EF=7490.8 meV
+2027-01-02 04:51:26.942 INFO: Epoch 200: loss=0.1725, RMSE_E_per_atom=0.6 meV, RMSE_F=17.2 meV / A, RMSE_Mu_per_atom=2.74 meA, RMSE_EF=7331.2 meV
+2027-01-02 04:58:53.096 INFO: Epoch 205: loss=0.1682, RMSE_E_per_atom=0.5 meV, RMSE_F=17.0 meV / A, RMSE_Mu_per_atom=2.78 meA, RMSE_EF=7285.2 meV
+2027-01-02 05:06:18.386 INFO: Epoch 210: loss=0.1661, RMSE_E_per_atom=0.6 meV, RMSE_F=16.9 meV / A, RMSE_Mu_per_atom=2.82 meA, RMSE_EF=7292.8 meV
+2027-01-02 05:13:43.665 INFO: Epoch 215: loss=0.1613, RMSE_E_per_atom=0.5 meV, RMSE_F=16.7 meV / A, RMSE_Mu_per_atom=2.88 meA, RMSE_EF=7248.3 meV
+2027-01-02 05:21:08.488 INFO: Epoch 220: loss=0.1612, RMSE_E_per_atom=0.5 meV, RMSE_F=16.7 meV / A, RMSE_Mu_per_atom=2.96 meA, RMSE_EF=7276.1 meV
+2027-01-02 05:28:33.185 INFO: Epoch 225: loss=0.1569, RMSE_E_per_atom=0.5 meV, RMSE_F=16.4 meV / A, RMSE_Mu_per_atom=3.03 meA, RMSE_EF=7233.4 meV
+2027-01-02 05:35:57.872 INFO: Epoch 230: loss=0.1516, RMSE_E_per_atom=0.5 meV, RMSE_F=16.2 meV / A, RMSE_Mu_per_atom=3.09 meA, RMSE_EF=7187.7 meV
+2027-01-02 05:43:22.745 INFO: Epoch 235: loss=0.1485, RMSE_E_per_atom=0.5 meV, RMSE_F=16.0 meV / A, RMSE_Mu_per_atom=3.10 meA, RMSE_EF=7209.2 meV
+2027-01-02 05:50:47.868 INFO: Epoch 240: loss=0.1472, RMSE_E_per_atom=0.5 meV, RMSE_F=15.9 meV / A, RMSE_Mu_per_atom=3.13 meA, RMSE_EF=7176.0 meV
+2027-01-02 05:58:13.038 INFO: Epoch 245: loss=0.1425, RMSE_E_per_atom=0.5 meV, RMSE_F=15.7 meV / A, RMSE_Mu_per_atom=3.21 meA, RMSE_EF=7122.2 meV
+2027-01-02 06:03:59.843 INFO: Training complete
+2027-01-02 06:03:59.858 INFO: WeightedLoss(energy_per_atom_weight=1000.0, forces_weight=500.0, )
+2027-01-02 06:03:59.858 INFO: FixedPointWrapper: mode=unroll_scf, scf_options=FixedPointSCFOptions(num_scf_steps=10, scf_tolerance=1e-06, mixing_parameter=0.3, constant_charge=True, use_autograd_forces=True, initial_density='local_guess', initial_fermi_level='zero'), linear_solve=inverse, fixedpoint_scf_stability=False
+2027-01-02 06:03:59.858 INFO: Setting global learning rate to 0.0005
+2027-01-02 06:03:59.860 INFO: Using gradient clipping with tolerance=10.000
+2027-01-02 06:05:37.715 INFO: Epoch 250: loss=0.1424, RMSE_E_per_atom=0.4 meV, RMSE_F=15.7 meV / A, RMSE_Mu_per_atom=3.27 meA, RMSE_EF=7138.8 meV
+2027-01-02 06:13:04.805 INFO: Epoch 255: loss=0.1395, RMSE_E_per_atom=0.4 meV, RMSE_F=15.5 meV / A, RMSE_Mu_per_atom=3.27 meA, RMSE_EF=7117.9 meV
+2027-01-02 06:20:29.474 INFO: Epoch 260: loss=0.1384, RMSE_E_per_atom=0.4 meV, RMSE_F=15.5 meV / A, RMSE_Mu_per_atom=3.29 meA, RMSE_EF=7104.2 meV
+2027-01-02 06:27:54.201 INFO: Epoch 265: loss=0.1361, RMSE_E_per_atom=0.4 meV, RMSE_F=15.3 meV / A, RMSE_Mu_per_atom=3.28 meA, RMSE_EF=7106.9 meV
+2027-01-02 06:35:20.948 INFO: Epoch 270: loss=0.1358, RMSE_E_per_atom=0.4 meV, RMSE_F=15.3 meV / A, RMSE_Mu_per_atom=3.32 meA, RMSE_EF=7048.9 meV
+2027-01-02 06:42:52.986 INFO: Epoch 275: loss=0.1344, RMSE_E_per_atom=0.4 meV, RMSE_F=15.2 meV / A, RMSE_Mu_per_atom=3.34 meA, RMSE_EF=7044.4 meV
+2027-01-02 06:50:24.734 INFO: Epoch 280: loss=0.1317, RMSE_E_per_atom=0.4 meV, RMSE_F=15.1 meV / A, RMSE_Mu_per_atom=3.41 meA, RMSE_EF=7064.3 meV
+2027-01-02 06:57:56.146 INFO: Epoch 285: loss=0.1297, RMSE_E_per_atom=0.4 meV, RMSE_F=15.0 meV / A, RMSE_Mu_per_atom=3.43 meA, RMSE_EF=7042.5 meV
+2027-01-02 07:05:28.090 INFO: Epoch 290: loss=0.1293, RMSE_E_per_atom=0.4 meV, RMSE_F=14.9 meV / A, RMSE_Mu_per_atom=3.48 meA, RMSE_EF=7070.4 meV
